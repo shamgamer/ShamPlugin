@@ -4,14 +4,22 @@ debug: false
 
 discord alerts:
   enabled: true # toggle Discord log alerts.
-  # webhook-url: the Discord webhook URL that will receive alerts.
+  # Use an HTTPS webhook URL. By default, alerts from one plugin are grouped for 2 seconds,
+  # then sent at most once every 30 seconds.
+  # Higher severity can send sooner. Each unsent record expires after two hours. Shutdown clears the queue.
+  # Grouped reports show up to 6 examples. A text attachment includes up to 64 if the preview is abbreviated.
   webhook-url: ""
-  # ping: can be changed to @everyone, @here, <@RoleID>, <@UserID> etc... or just normal text prefix to alert.
+  # ping: can be changed to @everyone, @here, <@&RoleID>, <@UserID> etc... or just normal text prefix to alert.
   ping: "@everyone"
   # alert-level: the minimum log level sent to Discord. valid values: info, warn, error
   alert-level: "warn"
   # ping-level: the minimum log level where ping text is included. valid values: info, warn, error, none
   ping-level: "error"
+  # Send each matching record separately. Rate limits and retries still apply. May cause many pings.
+  per-event: false
+  # Attach stack traces. With per-event enabled, separately logged stack frames each send an alert.
+  # False also skips stack frames logged one line at a time.
+  stacktrace: false
   # ignore: a list of substrings; any alert whose formatted message contains one of these will not be sent.
   ignore:
     - "Cannot reply to ClientboundHelloPacket without profile and access token"
@@ -26,69 +34,9 @@ map: # for minecraft color codes in messages, use § instead of &.
 
 uptime:
   enabled: true # toggle uptime tracking and /sham uptime.
-  flush-interval-seconds: 1
+  flush-interval-seconds: 30 # Maximum approximate uptime lost on a crash, in seconds.
   retention-days: -1 # the amount of days it keeps uptime logs, -1 is infinite.
   merge-gap-ms: 1000
-
-# !!DEPRECATED!! restarter will no longer receive updates and will be removed in version 27.1.0
-restarter: # All values are in server ticks, minecraft usually runs at 20 ticks per second.
-  start-delay-ticks: 432000   # default 6 hours (432000 ticks)
-  interval-ticks: 10          # default 0.5 seconds (10 ticks)
-  schedule:                   # 24-hour format
-    sunday: [ ]
-    monday:
-      - "19:00"
-    tuesday: [ ]
-    wednesday: [ ]
-    thursday: [ ]
-    friday:
-      - "09:00"
-    saturday: [ ]
-
-  # Message must be text inside "". sound must be a Bukkit enum name not mojang format.
-  # Valid Bukkit sound names can be found in the org.bukkit.Sound enum.
-  warnings:
-    1h:
-      message: "&e⚠ Server restarting in 1 hour!"
-      sound: "BLOCK_NOTE_BLOCK_PLING"
-    30m:
-      message: "&e⚠ Server restarting in 30 minutes!"
-      sound: "BLOCK_NOTE_BLOCK_PLING"
-    10m:
-      message: "&6⚠ Server restarting in 10 minutes!"
-      sound: "BLOCK_NOTE_BLOCK_BELL"
-    5m:
-      message: "&c⚠ Server restarting in 5 minutes!"
-      sound: "BLOCK_NOTE_BLOCK_CHIME"
-    1m:
-      message: "&4⚠ Server restarting in 1 minute!"
-      sound: "BLOCK_NOTE_BLOCK_BASS"
-    30s:
-      message: "&4⚠ Restarting in 30 seconds!"
-      sound: "BLOCK_NOTE_BLOCK_BASEDRUM"
-    10s:
-      message: "&4⚠ Restarting in 10 seconds!"
-      sound: "BLOCK_NOTE_BLOCK_BASEDRUM"
-    5s:
-      message: "&4⚠ Restarting in 5..."
-      sound: "BLOCK_NOTE_BLOCK_HAT"
-    4s:
-      message: "&4⚠ Restarting in 4..."
-      sound: "BLOCK_NOTE_BLOCK_HAT"
-    3s:
-      message: "&4⚠ Restarting in 3..."
-      sound: "BLOCK_NOTE_BLOCK_HAT"
-    2s:
-      message: "&4⚠ Restarting in 2..."
-      sound: "BLOCK_NOTE_BLOCK_HAT"
-    1s:
-      message: "&4⚠ Restarting in 1..."
-      sound: "BLOCK_NOTE_BLOCK_HAT"
-
-  restart:
-    command: "restart"
-    message: "&c⚠ Server is restarting now!"
-    sound: "BLOCK_ANVIL_LAND"
 
 update-checker:
   enabled: true
@@ -97,7 +45,7 @@ update-checker:
   include-prerelease: false # false will ignore beta and alpha versions
   interval-hours: 12
   notify-console: true # Notify in console after server start + at interval hours
-  notify-ops: true # Notify in player's chat at interval hours
+  notify-ops: true # Notify online operators once per version, shared with login notices
   notify-ops-on-login: true # Notify in player's chat at login for ops
   notify-ops-on-login-delay-ticks: 75 # Delay in tick after an op joins where they will be notified.
 
@@ -119,42 +67,73 @@ axrewards:
 
   login-streaks:
     # !! use /sham streak reward %player% <list> command in axrewards or outside to use !!
+    # For failed deliveries check /sham streak reward pending [--page=<number>] and use --resume=<tier>/<command-number>@<id>.
+    # Ordinary calls are new claims. Resume only missing commands. Newer streak changes take precedence.
     enabled: true # toggles login streaks
+    reward-placeholders-enabled: false # Exports %shamplugin_reward_<type>%; requires PlaceholderAPI and login streaks.
+    # Experimental. Transfer streak progress when ShamPlugin first sees a Floodgate link.
+    # Leave off to keep streaks per server UUID. Bedrock lookup and Floodgate's own linking still work.
+    experimental-floodgate-streak-transfers: false
+    # highest: larger active streak. merge: latest claim and highest record from either profile.
+    # java / bedrock: prefer that profile's record. reset: start the linked streak and its record at zero.
+    streak-linking-type: "highest"
     pause: false # prevents streaks from being lost when true, useful after long server maintenances
+    # Durations must be between 1 second and 3650 days.
     claim_period: "24h" # how much time must pass before grace is lose (example 24h: 24h for daily then another 24h to claim before grace used)
     default_grace_per_cycle: 2 # default number of missed claim windows players can skip without losing their streak
+    # Claims save their grace allowance. Rank changes apply from the next streak claim.
     # using a permission plugin give shamplugin.graces.<number> to override per player/rank, for example shamplugin.graces.3
     grace_reset_period: "7d" # !Changing this may reset active streaks! how often grace usage resets, counted from the day/time anchor below (values bellow a day aren't recommended)
     grace_reset_day: 1 # anchor day for the grace reset cycle, 0 Sunday 6 Saturday
-    grace_reset_time: 0:30 # anchor time of day (UTC) for the grace reset cycle
-    leaderboard_update_interval_minutes: 10 # how often the /streaktop and /higheststreaktop update their info
+    grace_reset_time: "0:30" # UTC time for the grace reset cycle. Keep this value quoted.
+    # Demand-driven refresh interval. Claims appear on the next refresh; admin edits/name/link changes invalidate immediately.
+    leaderboard_update_interval_minutes: 10 # 0 refreshes on each request; simultaneous requests share the refresh
     leaderboard_display_length: 10 # value from 1 to 100
+    player_cache_max_entries: 4096 # least-recently-used player records; 0 disables caching, negative uses 4096
+    # Leaderboard command labels and aliases. Use names without a leading slash; set aliases to [] to disable them.
+    commands:
+      streaktop:
+        command: "streaktop"
+        aliases: [st]
+      higheststreaktop:
+        command: "higheststreaktop"
+        aliases: [hst]
     rewards:
       daily: # example of <list> placeholders
         streak: true # true to increment streak when the reward is claimed.
+        # Text shown in the menu. These example values display the streak bonus separately from the base reward.
+        placeholder-value: "0" # Used below the first threshold or if the selected tier has no placeholder-value.
         bonuses: # what commands will be executed if the player has the amount of streaks when /sham streak reward is used
           3:
+            placeholder-value: "5"
             commands: # executed server side %player% from axrewards placeholder
               - "eco give %player% 5"
           7:
+            placeholder-value: "10"
             commands:
               - "eco give %player% 10"
           14:
+            placeholder-value: "15"
             commands:
               - "eco give %player% 15"
           28:
+            placeholder-value: "25"
             commands:
               - "eco give %player% 25"
       weekly:
         streak: false
+        placeholder-value: "0"
         bonuses:
           14:
+            placeholder-value: "50"
             commands:
               - "eco give %player% 50"
           28:
+            placeholder-value: "100"
             commands:
               - "eco give %player% 100"
           84:
+            placeholder-value: "150"
             commands:
               - "eco give %player% 150"
 
@@ -244,7 +223,7 @@ help:
       description: "Set how many items each player can buy for a specific amount of time"
     - command: "/bal"
       description: "Show how much money you have"
-    - command: "baltop"
+    - command: "/baltop"
       description: "Show the money leaderboard"
     - command: "/shop discount"
       description: "create, delete, set or unset a discount code for a shop"

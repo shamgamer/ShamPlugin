@@ -35,7 +35,7 @@ public class ShamCommand implements CommandExecutor, TabCompleter {
     public boolean onCommand(@NotNull CommandSender sender,
                              @NotNull Command command,
                              @NotNull String label,
-                             @NotNull String[] args) {
+                             @NotNull String @NotNull [] args) {
         if (args.length == 0) {
             sendRootUsage(sender);
             return true;
@@ -64,7 +64,8 @@ public class ShamCommand implements CommandExecutor, TabCompleter {
                 return handleStreakCommand(sender, remaining);
             }
             case "debug" -> {
-                return handleDebugCommand(sender, remaining);
+                handleDebugCommand(sender, remaining);
+                return true;
             }
         }
 
@@ -85,6 +86,13 @@ public class ShamCommand implements CommandExecutor, TabCompleter {
         String[] remaining = Arrays.copyOfRange(args, 1, args.length);
 
         switch (action) {
+            case "streaktop", "higheststreaktop" -> {
+                if (!sender.hasPermission("shamplugin.streak")) {
+                    sender.sendMessage("§cYou do not have permission.");
+                    return true;
+                }
+                return streakCommands.handleLeaderboard(sender, action.equals("higheststreaktop"));
+            }
             case "get" -> {
                 if (!sender.hasPermission("shamplugin.streak.get.others")) {
                     sender.sendMessage("§cYou do not have permission.");
@@ -94,7 +102,7 @@ public class ShamCommand implements CommandExecutor, TabCompleter {
                     sender.sendMessage("§cUsage: /sham streak get <player>");
                     return true;
                 }
-                return streakCommands.handleGetStatus(sender, remaining[0]);
+                return streakCommands.handleGetStatus(sender, String.join(" ", remaining));
             }
             case "set" -> {
                 if (!hasAdminPermission(sender)) {
@@ -116,35 +124,35 @@ public class ShamCommand implements CommandExecutor, TabCompleter {
             }
         }
 
-        sender.sendMessage("§cUsage: /sham streak [get|set|reward]");
+        sender.sendMessage("§cUsage: /sham streak [streaktop|higheststreaktop|get|set|reward]");
         return true;
     }
 
-    private boolean handleDebugCommand(CommandSender sender, String[] args) {
+    private void handleDebugCommand(CommandSender sender, String[] args) {
         if (!hasDebugPermission(sender)) {
             sender.sendMessage("§cYou do not have permission.");
-            return true;
+            return;
         }
         if (args.length != 1) {
             sender.sendMessage("§cUsage: /sham debug <alerts|versionsupport>");
-            return true;
+            return;
         }
 
         Manager plugin = Manager.getInstance();
         if (args[0].equalsIgnoreCase("versionsupport") || args[0].equalsIgnoreCase("versionsupportchecker")) {
             sender.sendMessage("§7Running the version support check; detailed results are being written to the console.");
             new VersionSupportChecker(plugin).logStartupReport(true);
-            return true;
+            return;
         }
 
         if (!args[0].equalsIgnoreCase("alerts")) {
             sender.sendMessage("§cUsage: /sham debug <alerts|versionsupport>");
-            return true;
+            return;
         }
 
         if (!plugin.getConfig().getBoolean("discord alerts.enabled", true)) {
             sender.sendMessage("§eDiscord alerts are disabled in config.yml.");
-            return true;
+            return;
         }
 
         String webhook = plugin.getConfig().getString("discord alerts.webhook-url", "").trim();
@@ -161,7 +169,7 @@ public class ShamCommand implements CommandExecutor, TabCompleter {
         Alerts alerts = plugin.getAlertsHandler();
         if (alerts == null) {
             sender.sendMessage("§7" + status + ".");
-            return true;
+            return;
         }
 
         alerts.fetchWebhookInfo().whenComplete((info, throwable) -> Bukkit.getScheduler().runTask(plugin, () -> {
@@ -170,14 +178,13 @@ public class ShamCommand implements CommandExecutor, TabCompleter {
                     : ", webhook-details=unavailable";
             sender.sendMessage("§7" + status + webhookDetails + ".");
         }));
-        return true;
     }
 
     @Override
     public List<String> onTabComplete(@NotNull CommandSender sender,
                                       @NotNull Command command,
                                       @NotNull String alias,
-                                      @NotNull String[] args) {
+                                      @NotNull String @NotNull [] args) {
         if (args.length == 1) {
             return StringUtil.copyPartialMatches(args[0], rootOptions(sender), new ArrayList<>());
         }
@@ -213,6 +220,10 @@ public class ShamCommand implements CommandExecutor, TabCompleter {
 
             if (sender.hasPermission("shamplugin.streak.get.others")) {
                 options.add("get");
+            }
+            if (sender.hasPermission("shamplugin.streak")) {
+                options.add("streaktop");
+                options.add("higheststreaktop");
             }
             if (hasAdminPermission(sender)) {
                 options.add("set");
@@ -296,6 +307,7 @@ public class ShamCommand implements CommandExecutor, TabCompleter {
             sender.sendMessage("§e/sham streak set <player> <value> [modify-last-claim]");
             if (rewardCommand != null) {
                 sender.sendMessage("§e/sham streak reward <player> <type>");
+                sender.sendMessage("§e/sham streak reward pending [--page=<number>]");
             }
         }
         if (hasDebugPermission(sender)) {

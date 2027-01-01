@@ -7,12 +7,12 @@ import org.bukkit.command.CommandSender;
 import org.bukkit.entity.Player;
 import org.bukkit.plugin.java.JavaPlugin;
 import org.bukkit.util.StringUtil;
-import org.jspecify.annotations.NonNull;
+import org.jetbrains.annotations.NotNull;
 
 import java.time.Duration;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.List;
-import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
 
 public class StreakCommands implements CommandExecutor {
@@ -26,39 +26,36 @@ public class StreakCommands implements CommandExecutor {
     }
 
     @Override
-    public boolean onCommand(@NonNull CommandSender sender, Command cmd, @NonNull String label, String @NonNull [] args) {
-        return handleSelfStatus(sender, cmd.getName().toLowerCase());
+    public boolean onCommand(@NotNull CommandSender sender, @NotNull Command cmd, @NotNull String label,
+                             @NotNull String @NotNull [] args) {
+        return handleSelfStatus(sender);
     }
 
-    public boolean handleSelfStatus(@NonNull CommandSender sender) {
-        return handleSelfStatus(sender, "streak");
+    public boolean handleSelfStatus(@NotNull CommandSender sender) {
+        if (!(sender instanceof Player player)) {
+            sender.sendMessage("§cOnly players can use /streak.");
+            return true;
+        }
+        String name = player.getName();
+        var id = player.getUniqueId();
+        sendStatus(sender, name, player, manager.inCommandOrder(id.toString(), () -> manager.getStatusAsync(id, name, player)));
+        return true;
     }
 
-    public boolean handleSelfStatus(@NonNull CommandSender sender, @NonNull String command) {
-        switch (command.toLowerCase()) {
-            case "streak" -> {
-                if (!(sender instanceof Player player)) {
-                    sender.sendMessage("§cOnly players can use /streak.");
-                    return true;
-                }
-                handleStatusLookup(sender, player, player.getUniqueId(), player.getName());
-            }
-            case "streaktop" -> {
-                int limit = plugin.getConfig().getInt("axrewards.login-streaks.leaderboard_display_length", 10);
-                sendLeaderboard(sender, manager.getTopCurrentAsync(limit), "Top Login Streaks", "No active streaks yet.", true);
-            }
-            case "higheststreaktop" -> {
-                int limit = plugin.getConfig().getInt("axrewards.login-streaks.leaderboard_display_length", 10);
-                sendLeaderboard(sender, manager.getTopHighestAsync(limit), "Highest Streaks", "No streak history yet.", false);
-            }
+    public boolean handleLeaderboard(@NotNull CommandSender sender, boolean highest) {
+        int limit = plugin.getConfig().getInt("axrewards.login-streaks.leaderboard_display_length", 10);
+        if (highest) {
+            sendLeaderboard(sender, manager.getTopHighestAsync(limit), "Highest Streaks", "No streak history yet.", false);
+        } else {
+            sendLeaderboard(sender, manager.getTopCurrentAsync(limit), "Top Login Streaks", "No active streaks yet.", true);
         }
         return true;
     }
 
-    private void sendLeaderboard(@NonNull CommandSender sender,
-                                 @NonNull CompletableFuture<List<PlayerStreak>> future,
-                                 @NonNull String title,
-                                 @NonNull String emptyMessage,
+    private void sendLeaderboard(@NotNull CommandSender sender,
+                                 @NotNull CompletableFuture<List<PlayerStreak>> future,
+                                 @NotNull String title,
+                                 @NotNull String emptyMessage,
                                  boolean current) {
         future.whenComplete((list, throwable) -> Bukkit.getScheduler().runTask(plugin, () -> {
             if (sender instanceof Player player && !player.isOnline()) {
@@ -84,8 +81,8 @@ public class StreakCommands implements CommandExecutor {
         }));
     }
 
-    public boolean handleGetStatus(@NonNull CommandSender sender, @NonNull String targetName) {
-        StreakTargetResolver.resolve(plugin, manager, targetName, true)
+    public boolean handleGetStatus(@NotNull CommandSender sender, @NotNull String targetName) {
+        manager.inCommandOrder(targetName, () -> StreakTargetResolver.resolve(plugin, manager, targetName, true))
                 .whenComplete((target, throwable) -> Bukkit.getScheduler().runTask(plugin, () -> {
                     if (throwable != null) {
                         plugin.getLogger().warning("Failed to resolve streak target " + targetName + ": " + throwable.getMessage());
@@ -98,21 +95,26 @@ public class StreakCommands implements CommandExecutor {
                         return;
                     }
 
-                    handleExistingStatusLookup(sender, target);
+                    sendStatus(sender, target.name(), null,
+                            manager.getExistingStatusAsync(target.streak(), target.player()));
                 }));
         return true;
     }
 
-    public boolean handleSet(@NonNull CommandSender sender, String @NonNull [] args) {
-        if (args.length < 2 || args.length > 3) {
+    public boolean handleSet(@NotNull CommandSender sender, @NotNull String @NotNull [] args) {
+        int valueIndex = args.length - 1;
+        boolean modifyLastClaim = true;
+        if (valueIndex > 0 && (args[valueIndex].equalsIgnoreCase("true") || args[valueIndex].equalsIgnoreCase("false"))) {
+            modifyLastClaim = Boolean.parseBoolean(args[valueIndex--]);
+        }
+        if (valueIndex < 1) {
             sender.sendMessage("§cUsage: /sham streak set <player> <value> [modify-last-claim]");
             return true;
         }
-
-        String targetName = args[0];
+        String targetName = String.join(" ", Arrays.copyOf(args, valueIndex));
         int value;
         try {
-            value = Integer.parseInt(args[1]);
+            value = Integer.parseInt(args[valueIndex]);
         } catch (NumberFormatException e) {
             sender.sendMessage("§cInvalid number.");
             return true;
@@ -123,24 +125,22 @@ public class StreakCommands implements CommandExecutor {
             return true;
         }
 
-        boolean modifyLastClaim = args.length < 3 || args[2].equalsIgnoreCase("true");
-        if (args.length == 3) {
-            if (!args[2].equalsIgnoreCase("true") && !args[2].equalsIgnoreCase("false")) {
-                sender.sendMessage("§cModify-last-claim must be true or false.");
-                return true;
-            }
-        }
-
-        StreakTargetResolver.resolve(plugin, manager, targetName, false)
+        boolean updateLastClaim = modifyLastClaim;
+        manager.inWriteOrder(targetName, () -> StreakTargetResolver.resolve(plugin, manager, targetName, false)
                 .thenCompose(target -> {
                     if (!target.found()) {
                         return CompletableFuture.completedFuture(new SetResult(target, null));
                     }
-                    return manager.setStreakAsync(target.uuid(), target.name(), value, modifyLastClaim)
+                    return manager.setStreakAsync(target.uuid(), target.name(), value, updateLastClaim,
+                                    target.bedrockUuid())
                             .thenApply(streak -> new SetResult(target, streak));
-                })
-                .whenComplete((result, throwable) -> Bukkit.getScheduler().runTask(plugin, () -> {
+                }))
+                .whenComplete((result, throwable) -> plugin.getServer().getScheduler().runTask(plugin, () -> {
                     if (throwable != null) {
+                        if (throwable.getCause() instanceof IllegalArgumentException invalid) {
+                            sender.sendMessage("§c" + invalid.getMessage());
+                            return;
+                        }
                         plugin.getLogger().warning("Failed to set streak for " + targetName + ": " + throwable.getMessage());
                         sender.sendMessage("§cCould not set the streak for " + targetName + ".");
                         return;
@@ -151,53 +151,36 @@ public class StreakCommands implements CommandExecutor {
                         return;
                     }
 
-                    sender.sendMessage("§aSet " + result.target().name() + "'s streak to " + result.streak().current);
+                    sender.sendMessage("§aSet " + result.target().name() + "'s streak to " + result.streak().current
+                            + (updateLastClaim ? "" : " §7(last claim unchanged, expiry still applies)"));
                 }));
 
         return true;
     }
 
-    public List<String> completePlayerNames(@NonNull String input) {
+    public List<String> completePlayerNames(@NotNull String input) {
         List<String> names = Bukkit.getOnlinePlayers().stream()
                 .map(Player::getName)
                 .toList();
         return StringUtil.copyPartialMatches(input, names, new ArrayList<>());
     }
 
-    private void handleStatusLookup(@NonNull CommandSender sender,
-                                    Player player,
-                                    @NonNull UUID uuid,
-                                    @NonNull String resolvedName) {
-        manager.getStatusAsync(uuid, resolvedName, player)
-                .whenComplete((status, throwable) -> Bukkit.getScheduler().runTask(plugin, () -> {
-                    if (player != null && !player.isOnline()) {
-                        return;
-                    }
-                    if (throwable != null) {
-                        plugin.getLogger().warning("Failed to load streak for " + resolvedName + ": " + throwable.getMessage());
-                        sender.sendMessage("§cCould not load your streak right now.");
-                        return;
-                    }
-
-                    sendStatusMessage(sender, resolvedName, status, true);
-                }));
+    private void sendStatus(CommandSender sender, String name, Player self,
+                            CompletableFuture<LoginStreakManager.StreakStatus> future) {
+        future.whenComplete((status, throwable) -> Bukkit.getScheduler().runTask(plugin, () -> {
+            if (self != null && !self.isOnline()) return;
+            if (throwable != null) {
+                plugin.getLogger().warning("Failed to load streak for " + name + ": " + throwable.getMessage());
+                sender.sendMessage(self != null ? "§cCould not load your streak right now."
+                        : "§cCould not load the streak for " + name + ".");
+                return;
+            }
+            sendStatusMessage(sender, name, status, self != null);
+        }));
     }
 
-    private void handleExistingStatusLookup(@NonNull CommandSender sender, StreakTargetResolver.Target target) {
-        manager.getExistingStatusAsync(target.streak(), target.player())
-                .whenComplete((status, throwable) -> Bukkit.getScheduler().runTask(plugin, () -> {
-                    if (throwable != null) {
-                        plugin.getLogger().warning("Failed to load streak for " + target.name() + ": " + throwable.getMessage());
-                        sender.sendMessage("§cCould not load the streak for " + target.name() + ".");
-                        return;
-                    }
-
-                    sendStatusMessage(sender, target.name(), status, false);
-                }));
-    }
-
-    private void sendStatusMessage(@NonNull CommandSender sender,
-                                   @NonNull String resolvedName,
+    private void sendStatusMessage(@NotNull CommandSender sender,
+                                   @NotNull String resolvedName,
                                    LoginStreakManager.StreakStatus status,
                                    boolean self) {
         Duration graceReset = manager.getTimeUntilGraceReset();
@@ -214,16 +197,11 @@ public class StreakCommands implements CommandExecutor {
             return "N/A";
         }
 
-        long seconds = Math.max(0L, duration.getSeconds());
-
-        long days = seconds / 86_400;
-        seconds %= 86_400;
-
-        long hours = seconds / 3_600;
-        seconds %= 3_600;
-
-        long minutes = seconds / 60;
-        seconds %= 60;
+        if (duration.isNegative()) duration = Duration.ZERO;
+        long days = duration.toDays();
+        int hours = duration.toHoursPart();
+        int minutes = duration.toMinutesPart();
+        int seconds = duration.toSecondsPart();
 
         StringBuilder out = new StringBuilder();
 

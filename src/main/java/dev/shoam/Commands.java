@@ -1,9 +1,9 @@
 package dev.shoam;
 
-import net.md_5.bungee.api.chat.ClickEvent;
-import net.md_5.bungee.api.chat.HoverEvent;
-import net.md_5.bungee.api.chat.TextComponent;
-import net.md_5.bungee.api.chat.hover.content.Text;
+import net.kyori.adventure.text.Component;
+import net.kyori.adventure.text.event.ClickEvent;
+import net.kyori.adventure.text.event.HoverEvent;
+import net.kyori.adventure.text.serializer.legacy.LegacyComponentSerializer;
 import org.bukkit.command.Command;
 import org.bukkit.command.CommandExecutor;
 import org.bukkit.command.CommandSender;
@@ -11,6 +11,7 @@ import org.jetbrains.annotations.NotNull;
 
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 
 /**
@@ -26,6 +27,8 @@ import java.util.Map;
  */
 public class Commands implements CommandExecutor {
 
+    private static final LegacyComponentSerializer LEGACY_SERIALIZER = LegacyComponentSerializer.legacySection();
+
     // legacy defaults (used if config missing)
     private static final int DEFAULT_LINES_PER_PAGE = 3;
     private static final int DEFAULT_MAX_LINE_CHARS = 60;
@@ -33,16 +36,14 @@ public class Commands implements CommandExecutor {
     private static final boolean DEFAULT_FORCE_SECOND_ITEM = true;
 
     @Override
-    public boolean onCommand(@NotNull CommandSender sender, @NotNull Command command, @NotNull String label, @NotNull String[] args) {
+    public boolean onCommand(@NotNull CommandSender sender, @NotNull Command command, @NotNull String label,
+                             @NotNull String @NotNull [] args) {
 
-        // Normalize command label to lowercase
-        String name = label.toLowerCase();
+        String name = command.getName().toLowerCase(Locale.ROOT);
 
         // Handle aliases automatically using plugin.yml
         switch (name) {
             case "map":
-            case "servermap":
-            case "worldmap":
                 if (!sender.hasPermission("shamplugin.map")) {
                     sender.sendMessage("§cYou do not have permission to use this command.");
                     return true;
@@ -71,7 +72,6 @@ public class Commands implements CommandExecutor {
                 return true;
 
             case "help":
-            case "commands":
                 if (!sender.hasPermission("shamplugin.help")) {
                     sender.sendMessage("§cYou do not have permission to use this command.");
                     return true;
@@ -86,7 +86,7 @@ public class Commands implements CommandExecutor {
                         // ignore and default to page 1
                     }
                 }
-                sendHelpPage(sender, page);
+                sendHelpPage(sender, page, label);
                 return true;
 
             default:
@@ -94,7 +94,7 @@ public class Commands implements CommandExecutor {
         }
     }
 
-    private void sendHelpPage(@NotNull CommandSender sender, int page) {
+    private void sendHelpPage(@NotNull CommandSender sender, int page, String label) {
         List<HelpEntry> entries = buildHelpEntries();
 
         // Pack all entries into visual lines using configured layout
@@ -118,22 +118,22 @@ public class Commands implements CommandExecutor {
         boolean isPlayer = sender instanceof org.bukkit.entity.Player;
         for (List<HelpEntry> line : pageLines) {
             if (isPlayer) {
-                TextComponent parent = new TextComponent("");
+                Component parent = Component.empty();
                 boolean first = true;
                 for (HelpEntry e : line) {
                     if (!first) {
                         // spacer between commands
-                        parent.addExtra(new TextComponent(" §7| "));
+                        parent = parent.append(legacy(" §7| "));
                     } else {
                         first = false;
                     }
-                    TextComponent cmdComp = new TextComponent("§b" + e.command);
+                    Component cmdComp = legacy("§b" + e.command());
                     // clicking a command places it into the player's chat input (SUGGEST)
-                    cmdComp.setClickEvent(new ClickEvent(ClickEvent.Action.SUGGEST_COMMAND, e.command));
-                    cmdComp.setHoverEvent(new HoverEvent(HoverEvent.Action.SHOW_TEXT, new Text("§7" + e.description)));
-                    parent.addExtra(cmdComp);
+                    cmdComp = cmdComp.clickEvent(ClickEvent.suggestCommand(e.command()));
+                    cmdComp = cmdComp.hoverEvent(HoverEvent.showText(legacy("§7" + e.description())));
+                    parent = parent.append(cmdComp);
                 }
-                sender.spigot().sendMessage(parent);
+                sender.sendMessage(parent);
             } else {
                 // console fallback - join entries with " | " using command - description
                 StringBuilder sb = new StringBuilder();
@@ -141,7 +141,7 @@ public class Commands implements CommandExecutor {
                 for (HelpEntry e : line) {
                     if (!first) sb.append(" | ");
                     first = false;
-                    sb.append(e.command).append(" - ").append(e.description);
+                    sb.append(e.command()).append(" - ").append(e.description());
                 }
                 sender.sendMessage(sb.toString());
             }
@@ -153,51 +153,51 @@ public class Commands implements CommandExecutor {
                 int prev = Math.max(1, page - 1);
                 int next = Math.min(totalPages, page + 1);
 
-                TextComponent footer = new TextComponent("");
+                Component footer = Component.empty();
 
                 // Prev button
                 if (page > 1) {
-                    TextComponent prevComp = new TextComponent("§a« Prev ");
-                    prevComp.setClickEvent(new ClickEvent(ClickEvent.Action.RUN_COMMAND, "/help " + prev));
-                    prevComp.setHoverEvent(new HoverEvent(HoverEvent.Action.SHOW_TEXT, new Text("§7Go to page " + prev)));
-                    footer.addExtra(prevComp);
+                    Component prevComp = legacy("§a« Prev ")
+                            .clickEvent(ClickEvent.runCommand("/" + label + " " + prev))
+                            .hoverEvent(HoverEvent.showText(legacy("§7Go to page " + prev)));
+                    footer = footer.append(prevComp);
                 } else {
                     // disabled gray prev
-                    footer.addExtra(new TextComponent("§7« Prev "));
+                    footer = footer.append(legacy("§7« Prev "));
                 }
 
                 // center page indicator
-                footer.addExtra(new TextComponent("§f Page §e" + page + " §f/ §e" + totalPages + " "));
+                footer = footer.append(legacy("§f Page §e" + page + " §f/ §e" + totalPages + " "));
 
                 // Next button
                 if (page < totalPages) {
-                    TextComponent nextComp = new TextComponent("§aNext »");
-                    nextComp.setClickEvent(new ClickEvent(ClickEvent.Action.RUN_COMMAND, "/help " + next));
-                    nextComp.setHoverEvent(new HoverEvent(HoverEvent.Action.SHOW_TEXT, new Text("§7Go to page " + next)));
-                    footer.addExtra(nextComp);
+                    Component nextComp = legacy("§aNext »")
+                            .clickEvent(ClickEvent.runCommand("/" + label + " " + next))
+                            .hoverEvent(HoverEvent.showText(legacy("§7Go to page " + next)));
+                    footer = footer.append(nextComp);
                 } else {
-                    // disabled grey next
-                    footer.addExtra(new TextComponent("§7Next »"));
+                    // Disabled next arrow
+                    footer = footer.append(legacy("§7Next »"));
                 }
 
-                sender.spigot().sendMessage(footer);
+                sender.sendMessage(footer);
                 // small usage hint, checks if help hint is enabled, if it is checks if not only page 1 or is page 1 then sends the hint.
                 var cfg = Manager.getInstance().getConfig();
                 if (cfg.getBoolean("help.show-help-hint", true)
                     && (!cfg.getBoolean("help.hint-page1-only", true) || page == 1)) {
-                        sender.spigot().sendMessage(new TextComponent(cfg.getString("help.help-hint","§7Click a command to place it in chat. Click the arrows to navigate pages.")));
+                        sender.sendMessage(legacy(cfg.getString("help.help-hint","§7Click a command to place it in chat. Click the arrows to navigate pages.")));
                 }
             } else {
                 var cfg = Manager.getInstance().getConfig();
                 if (cfg.getBoolean("help.show-help-hint", true)
                         && (!cfg.getBoolean("help.hint-page1-only", true) || page == 1)) {
-                    sender.sendMessage("Use /help <page> to navigate pages.");
+                    sender.sendMessage("Use /" + label + " <page> to navigate pages.");
                 }
             }
         } else if (sender instanceof org.bukkit.entity.Player) {
             var cfg = Manager.getInstance().getConfig();
             if (cfg.getBoolean("help.show-help-hint", true)) {
-                sender.spigot().sendMessage(new TextComponent(cfg.getString("help.help-hint","§7Click a command to place it in chat.")));
+                sender.sendMessage(legacy(cfg.getString("help.help-hint","§7Click a command to place it in chat.")));
             }
         }
     }
@@ -264,10 +264,10 @@ public class Commands implements CommandExecutor {
      * We ignore color codes and just use the raw command text length.
      */
     private int displayLength(HelpEntry e) {
-        if (e == null || e.command == null) return 0;
+        if (e == null || e.command() == null) return 0;
         // strip leading slashes for packing smaller width ("/home" -> "home" looks slightly shorter),
         // but keep them in the displayed text.
-        String cmd = e.command.startsWith("/") ? e.command.substring(1) : e.command;
+        String cmd = e.command().startsWith("/") ? e.command().substring(1) : e.command();
         return Math.max(1, cmd.length());
     }
 
@@ -289,6 +289,10 @@ public class Commands implements CommandExecutor {
             String desc = (descObj == null) ? "" : descObj.toString();
 
             cmd  = cmd.stripLeading();
+            if (cmd.equals("/streaktop") || cmd.equals("/higheststreaktop")) {
+                cmd = Manager.getInstance().leaderboardHelp(cmd.substring(1));
+                if (cmd == null) continue;
+            }
             desc = desc.trim();
 
             if (!cmd.isEmpty()) {
@@ -305,15 +309,11 @@ public class Commands implements CommandExecutor {
         }
     }
 
-    // Simple container for help entries
-    private static class HelpEntry {
-        final String command;
-        final String description;
+    private Component legacy(String message) {
+        return LEGACY_SERIALIZER.deserialize(message);
+    }
 
-        HelpEntry(String command, String description) {
-            this.command = command;
-            this.description = description;
-        }
+    private record HelpEntry(String command, String description) {
     }
 
     // -------------------- Config helpers --------------------

@@ -9,16 +9,18 @@ import org.apache.logging.log4j.core.Appender;
 import org.apache.logging.log4j.core.LogEvent;
 import org.apache.logging.log4j.core.LoggerContext;
 import org.apache.logging.log4j.core.appender.AbstractAppender;
+import org.apache.logging.log4j.core.async.AsyncLoggerConfig;
+import org.apache.logging.log4j.core.async.AsyncLoggerContext;
 import org.apache.logging.log4j.core.config.Configuration;
 import org.apache.logging.log4j.core.config.LoggerConfig;
 import org.apache.logging.log4j.core.config.Property;
 
 import java.io.ByteArrayOutputStream;
+import java.io.IOException;
 import java.io.PrintWriter;
 import java.io.StringWriter;
-import java.net.SocketException;
 import java.net.URI;
-import java.net.UnknownHostException;
+import java.net.URISyntaxException;
 import java.net.http.HttpClient;
 import java.net.http.HttpHeaders;
 import java.net.http.HttpRequest;
@@ -30,28 +32,31 @@ import java.time.Duration;
 import java.time.Instant;
 import java.time.ZoneOffset;
 import java.time.format.DateTimeFormatter;
+import java.util.ArrayDeque;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Collections;
+import java.util.Comparator;
+import java.util.EnumMap;
+import java.util.HashMap;
+import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Objects;
-import java.util.Queue;
+import java.util.StringJoiner;
+import java.util.TreeMap;
 import java.util.UUID;
-import java.util.concurrent.ConcurrentHashMap;
-import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.TimeUnit;
-import java.util.concurrent.atomic.AtomicBoolean;
-import java.util.concurrent.atomic.AtomicInteger;
+import java.util.function.LongSupplier;
 import java.util.logging.Handler;
 import java.util.logging.Level;
 import java.util.logging.LogRecord;
 import java.util.logging.Logger;
-import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
 public class Alerts extends Handler {
@@ -62,9 +67,14 @@ public class Alerts extends Handler {
     private static final ThreadLocal<Boolean> IN_PUBLISH = ThreadLocal.withInitial(() -> Boolean.FALSE);
 
     private static final Pattern ANSI_ESCAPE = Pattern.compile("\u001B\\[[0-?]*[ -/]*[@-~]");
-    private static final Pattern USER_MENTION = Pattern.compile("<@!?\\d+>");
-    private static final Pattern ROLE_MENTION = Pattern.compile("<@&\\d+>");
-    private static final Pattern WAIT_QUERY = Pattern.compile("(^|[?&])wait=");
+    private static final Pattern USER_MENTION = Pattern.compile("<@!?(\\d+)>");
+    private static final Pattern ROLE_MENTION = Pattern.compile("<@&(\\d+)>");
+    private static final Pattern WAIT_QUERY = Pattern.compile("(^|&)wait=");
+    private static final String PAPER_JUL_BRIDGE = "org.bukkit.craftbukkit.util.ForwardLogHandler";
+    private static final StackWalker LOG_CALL_STACK = StackWalker.getInstance();
+    private static final long BRIDGE_MATCH_MILLIS = 25L;
+    private static final int BRIDGE_MATCH_KEYS = 512;
+    private static final int BRIDGE_MATCHES_PER_KEY = 16;
 
     private static final DateTimeFormatter HUMAN_TIME_FORMAT =
             DateTimeFormatter.ofPattern("yyyy-MM-dd | HH:mm:ss.SSS").withZone(ZoneOffset.UTC);
@@ -77,42 +87,36 @@ public class Alerts extends Handler {
     private static final int EMBED_FIELD_VALUE_MAX = 1024;
     private static final int EMBED_FOOTER_MAX = 2048;
     private static final int EMBED_TOTAL_TEXT_MAX = 6000;
-    private static final int MAX_EMBED_FIELDS = 25;
-    private static final int MAX_QUEUE_SIZE = 5000;
-    private static final int MAX_SEND_ATTEMPTS = 5;
-    private static final int MAX_INVALID_REBUILDS = 2;
-    private static final int MAX_ATTACHMENT_BYTES = 512 * 1024;
-    private static final int ATTACHMENT_PREFERRED_OVERFLOW_THRESHOLD = 3000;
-    private static final int FP_MAX_FIELD_LEN = 512;
+    private static final int MAX_SECTION_CHARS = 16 * 1024;
 
-    private static final long SENDER_INTERVAL_MS = 1000L;
-    private static final int SENDER_BATCH_SIZE = 3;
+    private static final long POLL_INTERVAL_MS = 250L;
+    private static final long MIN_REQUEST_INTERVAL_MS = 1_000L;
+    private static final long RATE_LIMIT_MARGIN_MS = 250L;
     private static final long SEND_FAIL_WARN_COOLDOWN_MS = 15_000L;
-    private static final long NETWORK_BACKOFF_BASE_MS = 15_000L;
-    private static final long NETWORK_BACKOFF_MAX_MS = 120_000L;
-    private static final long DEDUP_WINDOW_MS = 25L;
-    private static final long DEDUP_RETENTION_MS = 30_000L;
-    private static final int DEDUP_MAX_SIZE_HARD = 10_000;
+    private static final long NETWORK_BACKOFF_BASE_MS = 2_000L;
+    private static final long NETWORK_BACKOFF_MAX_MS = 30_000L;
 
-    private final ConcurrentHashMap<String, Long> recentFingerprints = new ConcurrentHashMap<>();
-    private final AtomicInteger fingerprintOps = new AtomicInteger(0);
-    private final Queue<AlertMessage> sendQueue = new ConcurrentLinkedQueue<>();
-    private final AtomicInteger droppedDueToFullQueue = new AtomicInteger(0);
-
+    final AlertQueue sendQueue;
     private final URI webhookUri;
     private final String pingText;
     private final List<String> ignoreList;
     private final Severity alertLevel;
     private final Severity pingLevel;
+    private final boolean includeStackTrace;
     private final ScheduledExecutorService senderExecutor;
     private final HttpClient http;
+    private final LongSupplier nanoTime;
 
-    private volatile long networkBackoffUntilMs = 0L;
-    private volatile long networkBackoffMs = NETWORK_BACKOFF_BASE_MS;
+    // Only the sender touches the delivery cursor and monotonic request deadline.
+    private Delivery delivery;
+    private long nextRequestNanos;
+    private long networkBackoffMs = NETWORK_BACKOFF_BASE_MS;
     private volatile long lastSendFailWarnMs = 0L;
     private volatile boolean closed = false;
 
-    private volatile boolean log4jInstalled = false;
+    private volatile boolean paperJulBridgeInstalled;
+    private volatile boolean asyncLoggers;
+    private final Map<BridgeKey, ArrayDeque<BridgeCapture>> bridgeCaptures = new LinkedHashMap<>();
     private volatile LoggerContext log4jCtx = null;
     private volatile String log4jAppenderName = null;
 
@@ -184,79 +188,89 @@ public class Alerts extends Handler {
         PLAIN_CHUNKS
     }
 
-    private static final class AlertMessage {
+    static final class AlertMessage {
         final Severity severity;
         final String loggerName;
         final String body;
         final String exceptionSummary;
         final String stackTrace;
         final long timeMs;
-        int attempts;
+        final long lastTimeMs;
+        final String details;
 
-        AlertMessage(Severity severity, String loggerName, String body, String exceptionSummary, String stackTrace, long timeMs) {
+        AlertMessage(Severity severity, String loggerName, String body, String exceptionSummary, String stackTrace,
+                     long timeMs) {
+            this(severity, loggerName, body, exceptionSummary, stackTrace, timeMs, timeMs, "");
+        }
+
+        AlertMessage(Severity severity, String loggerName, String body, String exceptionSummary, String stackTrace,
+                     long timeMs, long lastTimeMs, String details) {
             this.severity = severity;
             this.loggerName = (loggerName == null || loggerName.isBlank()) ? "root" : loggerName;
             this.body = body == null ? "" : body;
             this.exceptionSummary = exceptionSummary == null ? "" : exceptionSummary;
             this.stackTrace = stackTrace == null ? "" : stackTrace;
             this.timeMs = timeMs > 0L ? timeMs : System.currentTimeMillis();
-            this.attempts = 0;
+            this.lastTimeMs = Math.max(this.timeMs, lastTimeMs);
+            this.details = details;
+        }
+
+        String timeRange() {
+            String first = formatTime(timeMs);
+            if (timeMs == lastTimeMs) return first;
+            String last = formatTime(lastTimeMs);
+            int timeStart = first.indexOf(" | ") + 3;
+            return first + " → " + (first.regionMatches(0, last, 0, timeStart) ? last.substring(timeStart) : last);
         }
     }
 
-    private static final class WebhookRequestPlan {
-        final PreparedWebhookRequest primaryRequest;
-        final List<PreparedWebhookRequest> followUpRequests;
+    private static final class Delivery {
+        final AlertQueue.Batch batch;
+        final AlertMessage entry;
+        WebhookRequestPlan plan;
+        int nextRequest;
+        long acceptedAt;
 
-        WebhookRequestPlan(PreparedWebhookRequest primaryRequest, List<PreparedWebhookRequest> followUpRequests) {
-            this.primaryRequest = primaryRequest;
-            this.followUpRequests = followUpRequests;
+        Delivery(AlertQueue.Batch batch) {
+            this.batch = batch;
+            this.entry = batch.render();
         }
     }
 
-    private static final class PreparedWebhookRequest {
-        final HttpRequest request;
-        final String logSummary;
+    private record WebhookRequestPlan(PreparedWebhookRequest primaryRequest, List<PreparedWebhookRequest> followUpRequests) {
+    }
 
-        PreparedWebhookRequest(HttpRequest request, String logSummary) {
-            this.request = request;
-            this.logSummary = logSummary;
-        }
+    private record PreparedWebhookRequest(HttpRequest request, String logSummary) {
     }
 
     private static final class SendResult {
         final boolean success;
         final boolean retryable;
-        final boolean countsAttempt;
         final boolean payloadRejected;
         final long retryAfterMs;
         final String message;
 
-        private SendResult(boolean success, boolean retryable, boolean countsAttempt, boolean payloadRejected, long retryAfterMs, String message) {
+        private SendResult(boolean success, boolean retryable, boolean payloadRejected, long retryAfterMs, String message) {
             this.success = success;
             this.retryable = retryable;
-            this.countsAttempt = countsAttempt;
             this.payloadRejected = payloadRejected;
             this.retryAfterMs = retryAfterMs;
             this.message = message == null ? "" : message;
         }
 
-        static SendResult success() {
-            return new SendResult(true, false, false, false, 0L, "");
+        static SendResult success(long delayMs) {
+            return new SendResult(true, false, false, delayMs, "");
         }
 
-        static SendResult failure(boolean retryable, boolean countsAttempt, boolean payloadRejected, long retryAfterMs, String message) {
-            return new SendResult(false, retryable, countsAttempt, payloadRejected, retryAfterMs, message);
+        static SendResult failure(boolean retryable, boolean payloadRejected, long retryAfterMs, String message) {
+            return new SendResult(false, retryable, payloadRejected, retryAfterMs, message);
         }
     }
 
-    private static final class OverflowSections {
-        final String messageOverflow;
-        final String stackTrace;
-
-        OverflowSections(String messageOverflow, String stackTrace) {
-            this.messageOverflow = messageOverflow == null ? "" : messageOverflow;
-            this.stackTrace = stackTrace == null ? "" : stackTrace;
+    private record OverflowSections(String messageOverflow, String stackTrace) {
+        OverflowSections {
+            messageOverflow = messageOverflow == null ? "" : messageOverflow;
+            stackTrace = stackTrace == null ? "" : stackTrace;
         }
 
         boolean isEmpty() {
@@ -267,7 +281,8 @@ public class Alerts extends Handler {
             StringBuilder out = new StringBuilder();
             out.append("Severity: ").append(entry.severity.getLabel()).append('\n');
             out.append("Logger: ").append(entry.loggerName).append('\n');
-            out.append("Time: ").append(formatTime(entry.timeMs)).append(" UTC").append('\n');
+            out.append("Time: ").append(entry.timeRange()).append(" UTC").append('\n');
+            if (!entry.details.isEmpty()) out.append('\n').append(entry.details);
             if (!messageOverflow.isBlank()) {
                 out.append('\n').append("Message Overflow").append('\n');
                 out.append(messageOverflow.trim()).append('\n');
@@ -280,44 +295,13 @@ public class Alerts extends Handler {
         }
     }
 
-    private static final class LimitedText {
-        final String shown;
-        final String remainder;
-
-        LimitedText(String shown, String remainder) {
-            this.shown = shown;
-            this.remainder = remainder;
-        }
+    private record LimitedText(String shown, String remainder) {
     }
 
-    private static final class EmbedBuildResult {
-        final Map<String, Object> embed;
-        final OverflowSections overflow;
-
-        EmbedBuildResult(Map<String, Object> embed, OverflowSections overflow) {
-            this.embed = embed;
-            this.overflow = overflow;
-        }
+    private record EmbedBuildResult(Map<String, Object> embed, OverflowSections overflow) {
     }
 
-    private static final class MultipartAttachment {
-        final String filename;
-        final byte[] bytes;
-        final String description;
-
-        MultipartAttachment(String filename, byte[] bytes, String description) {
-            this.filename = filename;
-            this.bytes = bytes;
-            this.description = description;
-        }
-    }
-
-    private static final class RateLimitInfo {
-        final long retryAfterMs;
-
-        RateLimitInfo(long retryAfterMs) {
-            this.retryAfterMs = retryAfterMs;
-        }
+    private record MultipartAttachment(String filename, byte[] bytes) {
     }
 
     private static final class Log4jForwardingAppender extends AbstractAppender {
@@ -336,11 +320,30 @@ public class Alerts extends Handler {
         }
     }
 
-    public Alerts(String webhookUrl, String pingText, List<String> ignoreList, Severity alertLevel, Severity pingLevel) {
-        this.webhookUri = buildWebhookUri(Objects.requireNonNull(webhookUrl, "webhookUrl"));
+    public Alerts(String webhookUrl, String pingText, List<String> ignoreList, Severity alertLevel, Severity pingLevel, boolean includeStackTrace) {
+        this(webhookUrl, pingText, ignoreList, alertLevel, pingLevel, includeStackTrace, false);
+    }
+
+    public Alerts(String webhookUrl, String pingText, List<String> ignoreList, Severity alertLevel, Severity pingLevel,
+                  boolean includeStackTrace, boolean perEvent) {
+        this(buildWebhookUri(webhookUrl), pingText, ignoreList, alertLevel, pingLevel, includeStackTrace, perEvent,
+                HttpClient.newBuilder().connectTimeout(Duration.ofSeconds(5)).build(), System::nanoTime);
+        senderExecutor.scheduleWithFixedDelay(this::processQueueSafely, 0L, POLL_INTERVAL_MS, TimeUnit.MILLISECONDS);
+        installLog4jAppender();
+    }
+
+    Alerts(URI webhookUri, String pingText, List<String> ignoreList, Severity alertLevel, Severity pingLevel,
+           boolean includeStackTrace, HttpClient http, LongSupplier nanoTime) {
+        this(webhookUri, pingText, ignoreList, alertLevel, pingLevel, includeStackTrace, false, http, nanoTime);
+    }
+
+    Alerts(URI webhookUri, String pingText, List<String> ignoreList, Severity alertLevel, Severity pingLevel,
+           boolean includeStackTrace, boolean perEvent, HttpClient http, LongSupplier nanoTime) {
+        this.webhookUri = webhookUri;
         this.pingText = (pingText == null || pingText.trim().isEmpty()) ? "@everyone" : pingText.trim();
         this.alertLevel = Objects.requireNonNull(alertLevel, "alertLevel");
         this.pingLevel = pingLevel;
+        this.includeStackTrace = includeStackTrace;
 
         setLevel(Level.ALL);
 
@@ -357,18 +360,49 @@ public class Alerts extends Handler {
             this.ignoreList = cleaned.isEmpty() ? Collections.emptyList() : cleaned;
         }
 
-        this.http = HttpClient.newBuilder()
-                .connectTimeout(Duration.ofSeconds(5))
-                .build();
+        this.http = http;
+        this.nanoTime = nanoTime;
+        this.sendQueue = new AlertQueue(nanoTime, perEvent);
+        this.nextRequestNanos = nanoTime.getAsLong();
 
         this.senderExecutor = Executors.newSingleThreadScheduledExecutor(r -> {
             Thread thread = new Thread(r, "Alerts-Sender-Thread");
             thread.setDaemon(true);
             return thread;
         });
-        this.senderExecutor.scheduleAtFixedRate(this::processQueueSafely, 0L, SENDER_INTERVAL_MS, TimeUnit.MILLISECONDS);
+    }
 
-        installLog4jAppender();
+    void registerJulHandler(Logger root) {
+        paperJulBridgeInstalled = Arrays.stream(root.getHandlers())
+                .anyMatch(handler -> PAPER_JUL_BRIDGE.equals(handler.getClass().getName()));
+        root.addHandler(this);
+    }
+
+    private boolean forwardedFromPaperJul(LogEvent event) {
+        return paperJulBridgeInstalled && event.getThreadId() == Thread.currentThread().threadId()
+                && LOG_CALL_STACK.walk(frames -> frames.anyMatch(frame ->
+                PAPER_JUL_BRIDGE.equals(frame.getClassName()) && "publish".equals(frame.getMethodName())));
+    }
+
+    private record BridgeKey(long threadId, Severity severity, String logger, String body, String exception) {}
+    private record BridgeCapture(boolean jul, long timeMs) {}
+
+    private boolean duplicateBridgeCapture(BridgeKey key, boolean jul, long timeMs) {
+        synchronized (bridgeCaptures) {
+            var captures = bridgeCaptures.computeIfAbsent(key, ignored -> new ArrayDeque<>());
+            for (var iterator = captures.iterator(); iterator.hasNext();) {
+                BridgeCapture capture = iterator.next();
+                if (capture.jul() != jul && Math.abs(capture.timeMs() - timeMs) <= BRIDGE_MATCH_MILLIS) {
+                    iterator.remove();
+                    if (captures.isEmpty()) bridgeCaptures.remove(key);
+                    return true;
+                }
+            }
+            if (captures.size() == BRIDGE_MATCHES_PER_KEY) captures.removeFirst();
+            captures.addLast(new BridgeCapture(jul, timeMs));
+            if (bridgeCaptures.size() > BRIDGE_MATCH_KEYS) bridgeCaptures.remove(bridgeCaptures.keySet().iterator().next());
+            return false;
+        }
     }
 
     public CompletableFuture<WebhookInfo> fetchWebhookInfo() {
@@ -409,28 +443,9 @@ public class Alerts extends Handler {
         IN_PUBLISH.set(Boolean.TRUE);
         try {
             Severity severity = Severity.fromJul(record.getLevel());
-            if (severity == null || !alertLevel.includes(severity)) return;
-
-            String bodyRaw = safeFormatBodyRaw(record);
-            String bodySan = sanitizeForDiscord(bodyRaw);
-            Throwable thrown = record.getThrown();
-            long timeMs = record.getMillis() > 0L ? record.getMillis() : System.currentTimeMillis();
-
-            String formattedRaw = formatAlertText(severity, record.getLoggerName(), bodyRaw, timeMs, thrown, false);
-            String formattedSan = formatAlertText(severity, record.getLoggerName(), bodySan, timeMs, thrown, true);
-            if (shouldIgnoreStrings(formattedRaw, formattedSan, bodyRaw, bodySan, thrown)) return;
-
-            String fingerprint = buildFingerprint(severity, record.getLoggerName(), bodySan, thrown);
-            if (shouldDropDuplicate(fingerprint, timeMs)) return;
-
-            enqueueMessage(new AlertMessage(
-                    severity,
-                    record.getLoggerName(),
-                    bodySan,
-                    sanitizeForDiscord(buildExceptionSummary(thrown)),
-                    sanitizeForDiscord(getStackTraceString(thrown)),
-                    timeMs
-            ));
+            if (!alertLevel.includes(severity)) return;
+            capture(severity, record.getLoggerName(), safeFormatBodyRaw(record), record.getThrown(), record.getMillis(),
+                    Thread.currentThread().threadId(), true);
         } catch (Throwable t) {
             try {
                 LOGGER.log(Level.SEVERE, "[Alerts] publish() failed: " + t.getMessage(), t);
@@ -448,8 +463,11 @@ public class Alerts extends Handler {
 
     @Override
     public void close() throws SecurityException {
-        if (closed) return;
-        closed = true;
+        synchronized (sendQueue) {
+            if (closed) return;
+            closed = true;
+            sendQueue.close();
+        }
 
         LOGGER.info("[Alerts] Closing Alerts handler...");
 
@@ -473,15 +491,6 @@ public class Alerts extends Handler {
 
         uninstallLog4jAppender();
 
-        try {
-            sendQueue.clear();
-        } catch (Throwable ignored) {
-        }
-        try {
-            recentFingerprints.clear();
-        } catch (Throwable ignored) {
-        }
-
         LOGGER.info("[Alerts] Alerts handler closed.");
     }
 
@@ -490,10 +499,11 @@ public class Alerts extends Handler {
         if (Boolean.TRUE.equals(IN_PUBLISH.get())) return;
 
         Severity severity = Severity.fromLog4j(event.getLevel());
-        if (severity == null || !alertLevel.includes(severity)) return;
+        if (!alertLevel.includes(severity)) return;
 
         String loggerName = event.getLoggerName();
-        if (SELF_LOGGER_NAME.equals(loggerName)) return;
+        // Capture bridged records via JUL, where Log4j event filters cannot drop them.
+        if (SELF_LOGGER_NAME.equals(loggerName) || forwardedFromPaperJul(event)) return;
 
         IN_PUBLISH.set(Boolean.TRUE);
         try {
@@ -504,29 +514,12 @@ public class Alerts extends Handler {
                 }
             } catch (Throwable ignored) {
             }
-            String bodySan = sanitizeForDiscord(bodyRaw);
             Throwable thrown = null;
             try {
                 thrown = event.getThrown();
             } catch (Throwable ignored) {
             }
-            long timeMs = event.getTimeMillis() > 0L ? event.getTimeMillis() : System.currentTimeMillis();
-
-            String formattedRaw = formatAlertText(severity, loggerName, bodyRaw, timeMs, thrown, false);
-            String formattedSan = formatAlertText(severity, loggerName, bodySan, timeMs, thrown, true);
-            if (shouldIgnoreStrings(formattedRaw, formattedSan, bodyRaw, bodySan, thrown)) return;
-
-            String fingerprint = buildFingerprint(severity, loggerName, bodySan, thrown);
-            if (shouldDropDuplicate(fingerprint, timeMs)) return;
-
-            enqueueMessage(new AlertMessage(
-                    severity,
-                    loggerName,
-                    bodySan,
-                    sanitizeForDiscord(buildExceptionSummary(thrown)),
-                    sanitizeForDiscord(getStackTraceString(thrown)),
-                    timeMs
-            ));
+            capture(severity, loggerName, bodyRaw, thrown, event.getTimeMillis(), event.getThreadId(), false);
         } catch (Throwable t) {
             try {
                 LOGGER.log(Level.FINE, "[Alerts] onLog4jEvent() failed: " + t.getMessage(), t);
@@ -537,15 +530,53 @@ public class Alerts extends Handler {
         }
     }
 
+    private void capture(Severity severity, String loggerName, String body, Throwable thrown, long timeMs,
+                         long threadId, boolean jul) {
+        String summary = buildExceptionSummary(thrown);
+        String trace = includeStackTrace || !ignoreList.isEmpty() ? getStackTraceString(thrown) : "";
+        String cleanBody = sanitizeForDiscord(body);
+        String cleanSummary = sanitizeForDiscord(summary);
+        String cleanTrace = sanitizeForDiscord(trace);
+        if (!ignoreList.isEmpty()) {
+            String raw = formatAlertText(severity, loggerName, body, timeMs, summary, trace);
+            String cleanLogger = loggerName == null ? null : sanitizeForDiscord(loggerName);
+            String clean = raw;
+            if (!Objects.equals(cleanLogger, loggerName) || !Objects.equals(cleanBody, body)
+                    || !Objects.equals(cleanSummary, summary) || !Objects.equals(cleanTrace, trace)) {
+                clean = formatAlertText(severity, cleanLogger, cleanBody, timeMs, cleanSummary, cleanTrace);
+            }
+            if (shouldIgnoreStrings(raw, clean)) return;
+        }
+        // Bound both the bridge cache and queued payloads, including plain-text fallback chunks.
+        loggerName = trimToLength(loggerName, 400);
+        cleanBody = trimToLength(cleanBody, MAX_SECTION_CHARS);
+        cleanSummary = trimToLength(cleanSummary, EMBED_FIELD_VALUE_MAX);
+        cleanTrace = includeStackTrace ? trimToLength(cleanTrace, MAX_SECTION_CHARS) : "";
+        // An async appender has no bridge frame. Match one copy from each capture path.
+        if (paperJulBridgeInstalled && asyncLoggers && (jul || threadId != Thread.currentThread().threadId())
+                && duplicateBridgeCapture(new BridgeKey(threadId, severity, loggerName, cleanBody, cleanSummary), jul, timeMs)) {
+            return;
+        }
+        boolean frame = thrown == null && AlertQueue.isFrame(cleanBody);
+        if (frame && !includeStackTrace) return;
+        String source = AlertQueue.source(loggerName, cleanBody);
+        sendQueue.offer(new AlertQueue.Payload(severity, source, cleanBody, cleanSummary, cleanTrace, frame),
+                timeMs > 0 ? timeMs : System.currentTimeMillis());
+    }
+
     private void installLog4jAppender() {
         try {
             LoggerContext ctx = (LoggerContext) LogManager.getContext(false);
             Configuration config = ctx.getConfiguration();
+            asyncLoggers = ctx instanceof AsyncLoggerContext || config.getRootLogger() instanceof AsyncLoggerConfig
+                    || config.getLoggers().values().stream().anyMatch(AsyncLoggerConfig.class::isInstance);
 
             String name = "ShamWebhookAlerts-" + System.identityHashCode(this);
             Log4jForwardingAppender appender = new Log4jForwardingAppender(name, this);
             appender.start();
 
+            log4jCtx = ctx;
+            log4jAppenderName = name;
             config.addAppender(appender);
             org.apache.logging.log4j.Level minimumLevel = alertLevel == Severity.INFO
                     ? org.apache.logging.log4j.Level.INFO
@@ -560,15 +591,9 @@ public class Alerts extends Handler {
 
             ctx.updateLoggers();
 
-            log4jCtx = ctx;
-            log4jAppenderName = name;
-            log4jInstalled = true;
-
             LOGGER.info("[Alerts] Log4j2 capture enabled (" + minimumLevel.name() + "+).");
         } catch (Throwable t) {
-            log4jInstalled = false;
-            log4jCtx = null;
-            log4jAppenderName = null;
+            uninstallLog4jAppender();
             try {
                 LOGGER.log(Level.FINE, "[Alerts] Log4j2 capture not available: " + t.getMessage());
             } catch (Throwable ignored) {
@@ -577,7 +602,6 @@ public class Alerts extends Handler {
     }
 
     private void uninstallLog4jAppender() {
-        if (!log4jInstalled) return;
         try {
             LoggerContext ctx = log4jCtx;
             String name = log4jAppenderName;
@@ -616,7 +640,6 @@ public class Alerts extends Handler {
             } catch (Throwable ignored) {
             }
         } finally {
-            log4jInstalled = false;
             log4jCtx = null;
             log4jAppenderName = null;
         }
@@ -630,132 +653,108 @@ public class Alerts extends Handler {
         }
     }
 
-    private void processQueue() {
-        if (closed || sendQueue.isEmpty()) return;
-        long now = System.currentTimeMillis();
-        if (now < networkBackoffUntilMs) return;
+    void processQueue() {
+        long now = nanoTime.getAsLong();
+        if (closed || now - nextRequestNanos < 0) return;
+        long dropped = sendQueue.drainDropped();
+        if (dropped > 0) LOGGER.warning("[Alerts] Queue capacity exceeded. Dropped " + dropped + " records.");
 
-        for (int i = 0; i < SENDER_BATCH_SIZE; i++) {
-            AlertMessage entry = sendQueue.poll();
-            if (entry == null) break;
-            sendAlert(entry);
+        // A prepared fallback can cross the expiry boundary while waiting to retry.
+        // Rebuild it from the remaining records only while the primary is unconfirmed.
+        if (delivery != null && delivery.nextRequest == 0 && delivery.batch.hasExpired(now)) {
+            sendQueue.retry(delivery.batch);
+            delivery = null;
         }
-    }
-
-    private void sendAlert(AlertMessage entry) {
-        if (entry == null) return;
-        if (entry.attempts >= MAX_SEND_ATTEMPTS) {
-            LOGGER.warning("[Alerts] Dropping message after " + entry.attempts + " failed attempts: " + summarizeForLog(buildPlainSummary(entry, true)));
-            return;
+        if (delivery != null && delivery.nextRequest > 0 && now - delivery.acceptedAt >= TimeUnit.HOURS.toNanos(1)) {
+            delivery = null;
+            LOGGER.warning("[Alerts] Expired an unfinished Discord alert.");
         }
-
-        SendResult result = dispatchWithFallback(entry);
-        if (result.success) {
-            clearNetworkBackoff();
-            return;
-        }
-
-        if (result.retryable) {
-            applyBackoff(result.retryAfterMs);
+        if (delivery == null) {
+            AlertQueue.Batch batch = sendQueue.pollReady(now);
+            long expired = sendQueue.drainExpired();
+            if (expired > 0) LOGGER.warning("[Alerts] Expired " + expired
+                    + (expired == 1 ? " record" : " records") + " queued for two hours.");
+            if (batch == null) return;
+            delivery = new Delivery(batch);
         }
 
-        maybeLogSendFailure(result.message);
-
-        if (!closed) {
-            AlertMessage retry = new AlertMessage(entry.severity, entry.loggerName, entry.body, entry.exceptionSummary, entry.stackTrace, entry.timeMs);
-            retry.attempts = entry.attempts + (result.countsAttempt ? 1 : 0);
-            if (retry.attempts < MAX_SEND_ATTEMPTS) {
-                enqueueMessage(retry);
-            } else {
-                LOGGER.warning("[Alerts] Message reached max retries and will be dropped: " + summarizeForLog(buildPlainSummary(entry, true)));
-            }
-        }
-    }
-
-    private SendResult dispatchWithFallback(AlertMessage entry) {
-        RenderMode[] modes = {
-                RenderMode.EMBED,
-                RenderMode.PLAIN_WITH_FILE,
-                RenderMode.PLAIN_CHUNKS
-        };
-
-        int invalidRebuilds = 0;
-        SendResult lastFailure = SendResult.failure(false, true, false, 0L, "unknown");
-
-        for (RenderMode mode : modes) {
-            if (mode != RenderMode.EMBED && invalidRebuilds > MAX_INVALID_REBUILDS) {
-                break;
-            }
-
-            WebhookRequestPlan plan;
+        // A tick can perform exactly one POST, even for format fallbacks and chunk retries.
+        Delivery current = delivery;
+        if (current.plan == null) {
             try {
-                plan = buildRequestPlan(entry, mode);
-            } catch (JsonSyntaxException e) {
-                return SendResult.failure(false, true, false, 0L, "Failed to serialize Discord webhook payload: " + e.getMessage());
-            } catch (Throwable t) {
-                return SendResult.failure(false, true, false, 0L, "Failed to build Discord webhook payload: " + t.getMessage());
-            }
-
-            SendResult result = executePlan(plan);
-            if (result.success) {
-                return result;
-            }
-
-            lastFailure = result;
-            if (!result.payloadRejected) {
-                return result;
-            }
-            invalidRebuilds++;
-        }
-
-        return lastFailure;
-    }
-
-    private SendResult executePlan(WebhookRequestPlan plan) {
-        boolean sentAny = false;
-        SendResult primary = executeRequest(plan.primaryRequest);
-        if (!primary.success) {
-            return primary;
-        }
-        sentAny = true;
-
-        for (PreparedWebhookRequest followUp : plan.followUpRequests) {
-            SendResult followUpResult = executeRequest(followUp);
-            if (!followUpResult.success) {
-                if (sentAny) {
-                    maybeLogSendFailure("Discord overflow delivery failed after primary alert succeeded: " + followUpResult.message);
-                    return SendResult.success();
-                }
-                return followUpResult;
+                current.plan = buildRequestPlan(current.entry, current.batch.mode);
+            } catch (RuntimeException e) {
+                delivery = null;
+                maybeLogSendFailure("Failed to prepare Discord alert: " + e.getClass().getSimpleName());
+                return;
             }
         }
-        return SendResult.success();
+        boolean primary = current.nextRequest == 0;
+        PreparedWebhookRequest request = primary ? current.plan.primaryRequest()
+                : current.plan.followUpRequests().get(current.nextRequest - 1);
+        if (closed) return;
+        SendResult result = executeRequest(request);
+        long finished = nanoTime.getAsLong();
+        long delay = Math.max(MIN_REQUEST_INTERVAL_MS, result.retryAfterMs);
+        if (result.retryable && result.retryAfterMs == 0) {
+            delay = networkBackoffMs;
+            networkBackoffMs = Math.min(2 * networkBackoffMs, NETWORK_BACKOFF_MAX_MS);
+        } else if (result.success) {
+            networkBackoffMs = NETWORK_BACKOFF_BASE_MS;
+        }
+        nextRequestNanos = finished + TimeUnit.MILLISECONDS.toNanos(delay);
+
+        if (result.success) {
+            if (primary) {
+                current.acceptedAt = finished;
+                sendQueue.sent(current.batch, finished);
+            }
+            if (++current.nextRequest > current.plan.followUpRequests().size()) delivery = null;
+        } else if (primary && result.payloadRejected && current.batch.mode != RenderMode.PLAIN_CHUNKS) {
+            current.batch.mode = current.batch.mode == RenderMode.EMBED ? RenderMode.PLAIN_WITH_FILE : RenderMode.PLAIN_CHUNKS;
+            current.plan = null;
+        } else {
+            if (!result.retryable) {
+                delivery = null;
+            } else if (primary && !sendQueue.perEvent && current.batch.mode == RenderMode.EMBED) {
+                // Keep counting reports during outages. Once Discord accepts a primary, freeze
+                // its plan and only retry the exact unconfirmed continuation.
+                sendQueue.retry(current.batch);
+                delivery = null;
+            }
+            maybeLogSendFailure(result.message + (result.retryable ? ". Retrying in " + delay + " ms." : ""));
+        }
     }
 
     private SendResult executeRequest(PreparedWebhookRequest prepared) {
         try {
-            HttpResponse<String> response = http.send(prepared.request, HttpResponse.BodyHandlers.ofString());
+            HttpResponse<String> response = http.send(prepared.request(), HttpResponse.BodyHandlers.ofString());
             int status = response.statusCode();
+            long bucketDelay = resetDelayMillis(response.headers());
             if (status >= 200 && status < 300) {
-                return SendResult.success();
+                return SendResult.success(bucketDelay);
             }
             if (status == 429) {
-                RateLimitInfo rateLimit = readRateLimitInfo(response.headers(), response.body());
-                return SendResult.failure(true, false, false, rateLimit.retryAfterMs, "Discord rate limited request (" + prepared.logSummary + ")");
+                long retryAfterMs = readRetryAfterMillis(response.headers(), response.body());
+                return SendResult.failure(true, false, Math.max(retryAfterMs, bucketDelay),
+                        "Discord rate limited request (" + prepared.logSummary() + ")");
             }
-            if (status >= 500) {
-                return SendResult.failure(true, false, false, 0L, "Discord webhook HTTP " + status + " for " + prepared.logSummary);
+            if (status == 408 || status >= 500) {
+                return SendResult.failure(true, false, bucketDelay, "Discord webhook HTTP " + status + " for " + prepared.logSummary());
             }
             boolean payloadRejected = status == 400;
-            String message = "Discord webhook HTTP " + status + " for " + prepared.logSummary;
+            String message = "Discord webhook HTTP " + status + " for " + prepared.logSummary();
             if (response.body() != null && !response.body().isBlank()) {
                 message += " | " + summarizeForLog(response.body());
             }
-            return SendResult.failure(false, true, payloadRejected, 0L, message);
-        } catch (Throwable t) {
+            return SendResult.failure(false, payloadRejected, bucketDelay, message);
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            return SendResult.failure(false, false, 0L, "Discord webhook request interrupted.");
+        } catch (IOException | RuntimeException t) {
             boolean networkIssue = isNetworkException(t);
-            return SendResult.failure(networkIssue, !networkIssue, false, 0L,
-                    "Discord webhook request failed for " + prepared.logSummary + ": " + t.getMessage());
+            return SendResult.failure(networkIssue, false, 0L,
+                    "Discord webhook request failed for " + prepared.logSummary() + ": " + t.getClass().getSimpleName());
         }
     }
 
@@ -777,27 +776,28 @@ public class Alerts extends Handler {
             payload.put("content", content);
         }
         payload.put("allowed_mentions", buildAllowedMentions(content));
-        payload.put("embeds", List.of(embedBuild.embed));
+        payload.put("embeds", List.of(embedBuild.embed()));
 
-        List<PreparedWebhookRequest> followUps = new ArrayList<>();
-        MultipartAttachment attachment = chooseOverflowAttachment(entry, embedBuild.overflow);
+        MultipartAttachment attachment = chooseOverflowAttachment(entry, embedBuild.overflow());
         if (attachment != null) {
             PreparedWebhookRequest primary = buildMultipartRequest(payload, attachment, "embed alert with attachment");
-            return new WebhookRequestPlan(primary, followUps);
+            return new WebhookRequestPlan(primary, List.of());
         }
 
         PreparedWebhookRequest primary = buildJsonRequest(payload, "embed alert");
-        followUps.addAll(buildOverflowFollowUpRequests(entry, embedBuild.overflow, false));
-        return new WebhookRequestPlan(primary, followUps);
+        return new WebhookRequestPlan(primary, List.of());
     }
 
     private WebhookRequestPlan buildPlainPlan(AlertMessage entry, boolean allowAttachment) {
-        String summary = buildPlainSummary(entry, false);
+        String summary = buildPlainSummary(entry).replace("@everyone", "@\u200Beveryone").replace("@here", "@\u200Bhere");
+        if (!allowAttachment && !entry.details.isEmpty()) {
+            summary += "\nDiscord rejected the attachment. See the server log for the remaining details.";
+        }
         String content = shouldPing(entry.severity) ? pingText : "";
         String combined = content.isBlank() ? summary : content + "\n\n" + summary;
         LimitedText splitSummary = splitForLimit(combined, MESSAGE_CONTENT_MAX);
-        String mainBody = splitSummary.shown;
-        String mainOverflow = splitSummary.remainder;
+        String mainBody = splitSummary.shown();
+        String mainOverflow = splitSummary.remainder();
 
         OverflowSections overflow = new OverflowSections(mainOverflow, entry.stackTrace);
 
@@ -805,16 +805,13 @@ public class Alerts extends Handler {
         payload.put("content", mainBody);
         payload.put("allowed_mentions", buildAllowedMentions(content));
 
-        List<PreparedWebhookRequest> followUps = new ArrayList<>();
         MultipartAttachment attachment = allowAttachment ? chooseOverflowAttachment(entry, overflow) : null;
-        PreparedWebhookRequest primary;
         if (attachment != null) {
-            primary = buildMultipartRequest(payload, attachment, "plain alert with attachment");
-        } else {
-            primary = buildJsonRequest(payload, "plain alert");
-            followUps.addAll(buildOverflowFollowUpRequests(entry, overflow, true));
+            PreparedWebhookRequest primary = buildMultipartRequest(payload, attachment, "plain alert with attachment");
+            return new WebhookRequestPlan(primary, List.of());
         }
-        return new WebhookRequestPlan(primary, followUps);
+        PreparedWebhookRequest primary = buildJsonRequest(payload, "plain alert");
+        return new WebhookRequestPlan(primary, buildOverflowFollowUpRequests(overflow));
     }
 
     private EmbedBuildResult buildEmbed(AlertMessage entry) {
@@ -829,12 +826,9 @@ public class Alerts extends Handler {
         if (!titleShowsLevel) {
             fields.add(embedField("Level", entry.severity.getLabel()));
         }
-        fields.add(embedField("Time", formatTime(entry.timeMs)));
+        fields.add(embedField(entry.timeMs == entry.lastTimeMs ? "Time (UTC)" : "First → last seen (UTC)", entry.timeRange()));
         if (!entry.exceptionSummary.isBlank()) {
-            fields.add(embedField("Exception", trimToLength(entry.exceptionSummary, 800)));
-        }
-        if (fields.size() > MAX_EMBED_FIELDS) {
-            fields = fields.subList(0, MAX_EMBED_FIELDS);
+            fields.add(embedField("Exception", entry.exceptionSummary));
         }
 
         int fixedChars = title.length();
@@ -847,20 +841,20 @@ public class Alerts extends Handler {
         int availableForDescription = Math.max(0, EMBED_TOTAL_TEXT_MAX - fixedChars);
         int descriptionLimit = Math.min(EMBED_DESCRIPTION_MAX, availableForDescription);
         LimitedText splitDescription = splitForLimit(body, descriptionLimit);
-        String description = splitDescription.shown;
-        String messageOverflow = splitDescription.remainder;
+        String description = splitDescription.shown();
+        String messageOverflow = splitDescription.remainder();
 
         String stackTrace = entry.stackTrace;
-        boolean overflowPresent = !messageOverflow.isBlank() || !stackTrace.isBlank();
+        boolean overflowPresent = !messageOverflow.isBlank() || !stackTrace.isBlank() || !entry.details.isEmpty();
         String footerText = "";
         if (overflowPresent) {
-            footerText = trimToLength("Additional alert details will be sent as follow-up text or a .txt attachment.", EMBED_FOOTER_MAX);
+            footerText = trimToLength("Additional details attached as a text file.", EMBED_FOOTER_MAX);
             int textUsed = fixedChars + description.length() + footerText.length();
             if (textUsed > EMBED_TOTAL_TEXT_MAX) {
                 int reduceBy = textUsed - EMBED_TOTAL_TEXT_MAX;
                 LimitedText tightenedDescription = splitForLimit(description, Math.max(0, description.length() - reduceBy));
-                description = tightenedDescription.shown;
-                String tightenedOverflow = tightenedDescription.remainder;
+                description = tightenedDescription.shown();
+                String tightenedOverflow = tightenedDescription.remainder();
                 messageOverflow = tightenedOverflow.isBlank() ? messageOverflow : tightenedOverflow + "\n" + messageOverflow;
             }
         }
@@ -870,9 +864,7 @@ public class Alerts extends Handler {
         embed.put("description", description);
         embed.put("color", entry.severity.getEmbedColor());
         embed.put("timestamp", Instant.ofEpochMilli(entry.timeMs).toString());
-        if (!fields.isEmpty()) {
-            embed.put("fields", fields);
-        }
+        embed.put("fields", fields);
         if (!footerText.isBlank()) {
             embed.put("footer", Map.of("text", footerText));
         }
@@ -881,50 +873,35 @@ public class Alerts extends Handler {
     }
 
     private MultipartAttachment chooseOverflowAttachment(AlertMessage entry, OverflowSections overflow) {
-        if (overflow.isEmpty()) return null;
+        if (overflow.isEmpty() && entry.details.isEmpty()) return null;
 
-        String attachmentText = overflow.asAttachmentText(entry);
-        byte[] bytes = attachmentText.getBytes(StandardCharsets.UTF_8);
-        if (bytes.length > MAX_ATTACHMENT_BYTES) return null;
-
-        boolean preferAttachment = bytes.length > ATTACHMENT_PREFERRED_OVERFLOW_THRESHOLD
-                || countChunkRequests(overflow, false) > 2
-                || !overflow.messageOverflow.isBlank();
-        if (!preferAttachment) return null;
-
-        return new MultipartAttachment(
-                buildAttachmentFilename(entry),
-                bytes,
-                "Full alert details"
-        );
+        byte[] bytes = overflow.asAttachmentText(entry).getBytes(StandardCharsets.UTF_8);
+        return new MultipartAttachment(buildAttachmentFilename(entry), bytes);
     }
 
-    private List<PreparedWebhookRequest> buildOverflowFollowUpRequests(AlertMessage entry, OverflowSections overflow, boolean plainOnly) {
+    private List<PreparedWebhookRequest> buildOverflowFollowUpRequests(OverflowSections overflow) {
         if (overflow.isEmpty()) return Collections.emptyList();
 
         List<PreparedWebhookRequest> requests = new ArrayList<>();
-        if (!overflow.messageOverflow.isBlank()) {
-            List<String> chunks = chunkPlainText("Message overflow:\n" + overflow.messageOverflow, MESSAGE_TEXT_CHUNK_MAX);
-            for (String chunk : chunks) {
-                Map<String, Object> payload = new LinkedHashMap<>();
-                payload.put("content", chunk);
-                payload.put("allowed_mentions", Map.of("parse", List.of()));
-                requests.add(buildJsonRequest(payload, "overflow message chunk"));
-            }
+        if (!overflow.messageOverflow().isBlank()) {
+            List<String> chunks = chunkPlainText("Message overflow:\n" + overflow.messageOverflow(), MESSAGE_TEXT_CHUNK_MAX);
+            appendChunkRequests(requests, chunks, "overflow message chunk");
         }
 
-        if (!overflow.stackTrace.isBlank()) {
-            List<String> chunks = plainOnly
-                    ? chunkPlainText("Stack trace:\n" + overflow.stackTrace, MESSAGE_TEXT_CHUNK_MAX)
-                    : chunkCodeBlockText(overflow.stackTrace, MESSAGE_CONTENT_MAX);
-            for (String chunk : chunks) {
-                Map<String, Object> payload = new LinkedHashMap<>();
-                payload.put("content", chunk);
-                payload.put("allowed_mentions", Map.of("parse", List.of()));
-                requests.add(buildJsonRequest(payload, "overflow stack trace chunk"));
-            }
+        if (!overflow.stackTrace().isBlank()) {
+            List<String> chunks = chunkPlainText("Stack trace:\n" + overflow.stackTrace(), MESSAGE_TEXT_CHUNK_MAX);
+            appendChunkRequests(requests, chunks, "overflow stack trace chunk");
         }
         return requests;
+    }
+
+    private void appendChunkRequests(List<PreparedWebhookRequest> requests, List<String> chunks, String logSummary) {
+        for (String chunk : chunks) {
+            Map<String, Object> payload = new LinkedHashMap<>();
+            payload.put("content", chunk);
+            payload.put("allowed_mentions", Map.of("parse", List.of()));
+            requests.add(buildJsonRequest(payload, logSummary));
+        }
     }
 
     private PreparedWebhookRequest buildJsonRequest(Map<String, Object> payload, String logSummary) {
@@ -943,8 +920,8 @@ public class Alerts extends Handler {
 
         writeMultipartPart(output, boundary, "payload_json", null, "application/json; charset=UTF-8",
                 JSON.toJson(payload).getBytes(StandardCharsets.UTF_8));
-        writeMultipartPart(output, boundary, "files[0]", attachment.filename, "text/plain; charset=UTF-8",
-                attachment.bytes);
+        writeMultipartPart(output, boundary, "files[0]", attachment.filename(), "text/plain; charset=UTF-8",
+                attachment.bytes());
         writeString(output, "--" + boundary + "--\r\n");
 
         HttpRequest request = HttpRequest.newBuilder(webhookUri)
@@ -974,23 +951,6 @@ public class Alerts extends Handler {
         output.writeBytes(value.getBytes(StandardCharsets.UTF_8));
     }
 
-    private void enqueueMessage(AlertMessage message) {
-        if (message == null || closed) return;
-
-        int currentSize = sendQueue.size();
-        if (currentSize >= MAX_QUEUE_SIZE) {
-            int toDrop = Math.max(1, MAX_QUEUE_SIZE / 10);
-            for (int i = 0; i < toDrop; i++) {
-                AlertMessage dropped = sendQueue.poll();
-                if (dropped == null) break;
-                droppedDueToFullQueue.incrementAndGet();
-            }
-            LOGGER.warning("[Alerts] Queue reached max size. Dropped " + droppedDueToFullQueue.get() + " oldest messages so far.");
-        }
-
-        sendQueue.add(message);
-    }
-
     private boolean shouldPing(Severity severity) {
         return pingLevel != null && pingLevel.includes(severity) && !pingText.isBlank();
     }
@@ -1010,7 +970,8 @@ public class Alerts extends Handler {
         }
     }
 
-    private String formatAlertText(Severity severity, String loggerName, String body, long timeMs, Throwable thrown, boolean sanitizeException) {
+    private String formatAlertText(Severity severity, String loggerName, String body, long timeMs,
+                                   String summary, String trace) {
         StringBuilder sb = new StringBuilder();
         sb.append('[').append(severity.getLabel()).append(']').append(' ');
         sb.append('(').append(loggerName != null ? loggerName : "root").append(')');
@@ -1019,19 +980,11 @@ public class Alerts extends Handler {
         }
         sb.append('\n').append("Time: ").append(formatTime(timeMs)).append(" UTC");
 
-        if (thrown != null) {
-            String summary = buildExceptionSummary(thrown);
-            String trace = getStackTraceString(thrown);
-            if (sanitizeException) {
-                summary = sanitizeForDiscord(summary);
-                trace = sanitizeForDiscord(trace);
-            }
-            if (!summary.isBlank()) {
-                sb.append('\n').append("Exception: ").append(summary);
-            }
-            if (!trace.isBlank()) {
-                sb.append('\n').append("Stack Trace:").append('\n').append(trace);
-            }
+        if (!summary.isBlank()) {
+            sb.append('\n').append("Exception: ").append(summary);
+        }
+        if (!trace.isBlank()) {
+            sb.append('\n').append("Stack Trace:").append('\n').append(trace);
         }
         return sb.toString();
     }
@@ -1077,142 +1030,27 @@ public class Alerts extends Handler {
         }
     }
 
-    private boolean shouldIgnoreStrings(String formattedRaw, String formattedSan, String bodyRaw, String bodySan, Throwable thrown) {
-        if (ignoreList == null || ignoreList.isEmpty()) return false;
-
-        String fRaw = formattedRaw == null ? "" : formattedRaw;
-        String bRaw = bodyRaw == null ? "" : bodyRaw;
-        String fSan = sanitizeForDiscord(formattedSan == null ? fRaw : formattedSan);
-        String bSan = sanitizeForDiscord(bodySan == null ? bRaw : bodySan);
-
-        String thrownMsgRaw = (thrown == null || thrown.getMessage() == null) ? "" : thrown.getMessage();
-        String stackRaw = thrown == null ? "" : getStackTraceString(thrown);
-        String thrownMsgSan = sanitizeForDiscord(thrownMsgRaw);
-        String stackSan = sanitizeForDiscord(stackRaw);
-
-        String fRawN = normalizeForContains(fRaw);
-        String bRawN = normalizeForContains(bRaw);
-        String fSanN = normalizeForContains(fSan);
-        String bSanN = normalizeForContains(bSan);
-        String thrownRawN = normalizeForContains(thrownMsgRaw);
-        String stackRawN = normalizeForContains(stackRaw);
-        String thrownSanN = normalizeForContains(thrownMsgSan);
-        String stackSanN = normalizeForContains(stackSan);
-
-        for (String rawPattern : ignoreList) {
-            if (rawPattern == null) continue;
-            String pattern = rawPattern.trim();
-            if (pattern.isEmpty()) continue;
-
-            if (fRaw.contains(pattern) || bRaw.contains(pattern) || thrownMsgRaw.contains(pattern) || stackRaw.contains(pattern)) return true;
-            if (fSan.contains(pattern) || bSan.contains(pattern) || thrownMsgSan.contains(pattern) || stackSan.contains(pattern)) return true;
-
-            String normalizedPattern = normalizeForContains(pattern);
-            if (normalizedPattern.isEmpty()) continue;
-
-            if (fRawN.contains(normalizedPattern) || bRawN.contains(normalizedPattern)
-                    || thrownRawN.contains(normalizedPattern) || stackRawN.contains(normalizedPattern)) return true;
-            if (fSanN.contains(normalizedPattern) || bSanN.contains(normalizedPattern)
-                    || thrownSanN.contains(normalizedPattern) || stackSanN.contains(normalizedPattern)) return true;
+    private boolean shouldIgnoreStrings(String raw, String clean) {
+        String normalized = normalizeForContains(clean);
+        for (String pattern : ignoreList) {
+            if (raw.contains(pattern) || clean.contains(pattern)) return true;
+            String normalizedPattern = normalizeForContains(sanitizeForDiscord(pattern));
+            if (!normalizedPattern.isEmpty() && normalized.contains(normalizedPattern)) return true;
         }
         return false;
     }
 
-    private String normalizeForContains(String input) {
-        if (input == null) return "";
-        String cleaned = sanitizeForDiscord(input);
-        String lower = cleaned.toLowerCase(Locale.ROOT);
+    private static String normalizeForContains(String input) {
+        String lower = input.toLowerCase(Locale.ROOT);
         StringBuilder out = new StringBuilder(lower.length());
-        boolean prevWs = false;
+        boolean previousWhitespace = false;
         for (int i = 0; i < lower.length(); i++) {
             char c = lower.charAt(i);
-            boolean ws = Character.isWhitespace(c);
-            if (ws) {
-                if (!prevWs) out.append(' ');
-            } else {
-                out.append(c);
+            boolean whitespace = Character.isWhitespace(c);
+            if (!whitespace || !previousWhitespace) {
+                out.append(whitespace ? ' ' : c);
             }
-            prevWs = ws;
-        }
-        return out.toString().trim();
-    }
-
-    private boolean shouldDropDuplicate(String fingerprint, long timeMs) {
-        if (fingerprint == null || fingerprint.isBlank()) return false;
-
-        AtomicBoolean duplicate = new AtomicBoolean(false);
-        recentFingerprints.compute(fingerprint, (key, previous) -> {
-            if (previous != null) {
-                long delta = Math.abs(timeMs - previous);
-                if (delta <= DEDUP_WINDOW_MS) {
-                    duplicate.set(true);
-                    return Math.min(previous, timeMs);
-                }
-            }
-            return timeMs;
-        });
-
-        int ops = fingerprintOps.incrementAndGet();
-        if ((ops & 0x7F) == 0) {
-            cleanupDedupCache(timeMs);
-        }
-        if (recentFingerprints.size() > DEDUP_MAX_SIZE_HARD) {
-            recentFingerprints.clear();
-        }
-        return duplicate.get();
-    }
-
-    private void cleanupDedupCache(long nowMs) {
-        try {
-            if (recentFingerprints.isEmpty()) return;
-            for (var entry : recentFingerprints.entrySet()) {
-                Long ts = entry.getValue();
-                if (ts == null) continue;
-                if (nowMs - ts > DEDUP_RETENTION_MS) {
-                    recentFingerprints.remove(entry.getKey(), ts);
-                }
-            }
-        } catch (Throwable ignored) {
-        }
-    }
-
-    private String buildFingerprint(Severity severity, String loggerName, String body, Throwable thrown) {
-        String sSeverity = normalizeForContainsCapped(severity == null ? "warn" : severity.getLabel(), 16);
-        String sLogger = normalizeForContainsCapped(loggerName == null ? "root" : loggerName, 128);
-        String sBody = normalizeForContainsCapped(body, FP_MAX_FIELD_LEN);
-
-        String throwableClass = "";
-        String throwableMsg = "";
-        if (thrown != null) {
-            try {
-                throwableClass = thrown.getClass().getName();
-            } catch (Throwable ignored) {
-            }
-            try {
-                throwableMsg = thrown.getMessage();
-            } catch (Throwable ignored) {
-            }
-        }
-
-        String sThrowableClass = normalizeForContainsCapped(throwableClass, 256);
-        String sThrowableMsg = normalizeForContainsCapped(throwableMsg, FP_MAX_FIELD_LEN);
-        return sSeverity + "|" + sLogger + "|" + sBody + "|" + sThrowableClass + "|" + sThrowableMsg;
-    }
-
-    private String normalizeForContainsCapped(String input, int capLen) {
-        if (input == null || capLen <= 0) return "";
-        String cleaned = sanitizeForDiscord(input).toLowerCase(Locale.ROOT);
-        StringBuilder out = new StringBuilder(Math.min(cleaned.length(), capLen));
-        boolean prevWs = false;
-        for (int i = 0; i < cleaned.length() && out.length() < capLen; i++) {
-            char c = cleaned.charAt(i);
-            boolean ws = Character.isWhitespace(c);
-            if (ws) {
-                if (!prevWs) out.append(' ');
-            } else {
-                out.append(c);
-            }
-            prevWs = ws;
+            previousWhitespace = whitespace;
         }
         return out.toString().trim();
     }
@@ -1220,34 +1058,22 @@ public class Alerts extends Handler {
     private static String sanitizeForDiscord(String input) {
         if (input == null || input.isEmpty()) return "";
         String noAnsi = ANSI_ESCAPE.matcher(input).replaceAll("");
-        StringBuilder out = new StringBuilder(noAnsi.length());
+        StringBuilder out = null;
         for (int i = 0; i < noAnsi.length(); i++) {
             char c = noAnsi.charAt(i);
             if (c == '\n' || c == '\r' || c == '\t' || (c >= 0x20 && c != 0x7F)) {
-                out.append(c);
+                if (out != null) out.append(c);
+            } else if (out == null) {
+                out = new StringBuilder(noAnsi.length()).append(noAnsi, 0, i);
             }
         }
-        return out.toString();
+        return out == null ? noAnsi : out.toString();
     }
 
-    private Map<String, Object> buildAllowedMentions(String content) {
-        List<String> parse = new ArrayList<>();
-        if (content != null && !content.isBlank()) {
-            if (content.contains("@everyone") || content.contains("@here")) {
-                parse.add("everyone");
-            }
-            Matcher userMatcher = USER_MENTION.matcher(content);
-            if (userMatcher.find()) {
-                parse.add("users");
-            }
-            Matcher roleMatcher = ROLE_MENTION.matcher(content);
-            if (roleMatcher.find()) {
-                parse.add("roles");
-            }
-        }
-        Map<String, Object> allowed = new LinkedHashMap<>();
-        allowed.put("parse", parse);
-        return allowed;
+    static Map<String, Object> buildAllowedMentions(String content) {
+        return Map.of("parse", content.contains("@everyone") || content.contains("@here") ? List.of("everyone") : List.of(),
+                "users", USER_MENTION.matcher(content).results().map(m -> m.group(1)).distinct().toList(),
+                "roles", ROLE_MENTION.matcher(content).results().map(m -> m.group(1)).distinct().toList());
     }
 
     private static Map<String, String> embedField(String name, String value) {
@@ -1257,19 +1083,16 @@ public class Alerts extends Handler {
         return field;
     }
 
-    private String buildPlainSummary(AlertMessage entry, boolean includeStackTrace) {
+    private String buildPlainSummary(AlertMessage entry) {
         StringBuilder out = new StringBuilder();
         out.append('[').append(entry.severity.getLabel()).append(']').append(' ');
         out.append('(').append(entry.loggerName).append(')');
         if (!entry.body.isBlank()) {
             out.append(' ').append(entry.body);
         }
-        out.append('\n').append("Time: ").append(formatTime(entry.timeMs)).append(" UTC");
+        out.append('\n').append("Time: ").append(entry.timeRange()).append(" UTC");
         if (!entry.exceptionSummary.isBlank()) {
             out.append('\n').append("Exception: ").append(entry.exceptionSummary);
-        }
-        if (includeStackTrace && !entry.stackTrace.isBlank()) {
-            out.append('\n').append("Stack Trace:").append('\n').append(entry.stackTrace);
         }
         return out.toString();
     }
@@ -1294,35 +1117,11 @@ public class Alerts extends Handler {
         }
     }
 
-    private void applyBackoff(long retryAfterMs) {
-        if (retryAfterMs > 0L) {
-            long until = System.currentTimeMillis() + retryAfterMs;
-            if (until > networkBackoffUntilMs) {
-                networkBackoffUntilMs = until;
-            }
-            return;
-        }
-
-        long now = System.currentTimeMillis();
-        long proposedUntil = now + networkBackoffMs;
-        if (proposedUntil > networkBackoffUntilMs) {
-            networkBackoffUntilMs = proposedUntil;
-        }
-        networkBackoffMs = Math.min(networkBackoffMs * 2L, NETWORK_BACKOFF_MAX_MS);
-    }
-
-    private void clearNetworkBackoff() {
-        networkBackoffUntilMs = 0L;
-        networkBackoffMs = NETWORK_BACKOFF_BASE_MS;
-    }
-
     private boolean isNetworkException(Throwable throwable) {
         Throwable current = throwable;
         int depth = 0;
         while (current != null && depth++ < 8) {
-            if (current instanceof UnknownHostException
-                    || current instanceof java.net.SocketTimeoutException
-                    || current instanceof SocketException
+            if (current instanceof IOException
                     || current instanceof UnresolvedAddressException) {
                 return true;
             }
@@ -1331,56 +1130,52 @@ public class Alerts extends Handler {
         return false;
     }
 
-    private RateLimitInfo readRateLimitInfo(HttpHeaders headers, String body) {
-        double seconds = 0.0;
-        String resetAfter = headers.firstValue("X-RateLimit-Reset-After").orElse("");
-        if (!resetAfter.isBlank()) {
-            try {
-                seconds = Double.parseDouble(resetAfter.trim());
-            } catch (NumberFormatException ignored) {
-            }
-        }
-        if (seconds <= 0.0) {
-            String retryAfterHeader = headers.firstValue("Retry-After").orElse("");
-            if (!retryAfterHeader.isBlank()) {
-                try {
-                    seconds = Double.parseDouble(retryAfterHeader.trim());
-                } catch (NumberFormatException ignored) {
-                }
-            }
-        }
-        if (seconds <= 0.0 && body != null && !body.isBlank()) {
-            try {
-                Object parsed = JSON.fromJson(body, Object.class);
-                if (parsed instanceof Map<?, ?> map) {
-                    Object retryAfter = map.get("retry_after");
-                    if (retryAfter instanceof Number number) {
-                        seconds = number.doubleValue();
-                    } else if (retryAfter instanceof String text) {
-                        seconds = Double.parseDouble(text);
-                    }
-                }
-            } catch (Exception ignored) {
-            }
-        }
-        long ms = Math.max(1000L, (long) Math.ceil(seconds * 1000.0));
-        return new RateLimitInfo(ms);
+    private static long resetDelayMillis(HttpHeaders headers) {
+        if (!"0".equals(headers.firstValue("X-RateLimit-Remaining").orElse("").trim())) return 0;
+        return resetAfterMillis(headers);
     }
 
-    private int countChunkRequests(OverflowSections overflow, boolean plainOnly) {
-        int count = 0;
-        if (!overflow.messageOverflow.isBlank()) {
-            count += chunkPlainText("Message overflow:\n" + overflow.messageOverflow, MESSAGE_TEXT_CHUNK_MAX).size();
+    private static long resetAfterMillis(HttpHeaders headers) {
+        double seconds = positiveSeconds(headers.firstValue("X-RateLimit-Reset-After").orElse(""));
+        if (seconds <= 0) {
+            double reset = positiveSeconds(headers.firstValue("X-RateLimit-Reset").orElse(""));
+            seconds = reset - System.currentTimeMillis() / 1000.0;
         }
-        if (!overflow.stackTrace.isBlank()) {
-            count += plainOnly
-                    ? chunkPlainText("Stack trace:\n" + overflow.stackTrace, MESSAGE_TEXT_CHUNK_MAX).size()
-                    : chunkCodeBlockText(overflow.stackTrace, MESSAGE_CONTENT_MAX).size();
-        }
-        return count;
+        return withMargin(seconds);
     }
 
-    private static List<String> chunkPlainText(String text, int maxLen) {
+    private static long readRetryAfterMillis(HttpHeaders headers, String body) {
+        double seconds = positiveSeconds(headers.firstValue("Retry-After").orElse(""));
+        if (body != null && !body.isBlank()) {
+            try {
+                JsonObject parsed = JSON.fromJson(body, JsonObject.class);
+                if (parsed != null) seconds = Math.max(seconds, positiveSeconds(text(parsed, "retry_after")));
+            } catch (RuntimeException ignored) {
+                // A proxy may return HTML instead of a Discord error object.
+            }
+        }
+        return seconds > 0 ? withMargin(seconds) : resetAfterMillis(headers);
+    }
+
+    private static long withMargin(double seconds) {
+        return seconds > 0 ? (long) Math.ceil(seconds * 1000.0 + RATE_LIMIT_MARGIN_MS) : 0L;
+    }
+
+    private static double positiveSeconds(String value) {
+        try {
+            double seconds = Double.parseDouble(value);
+            return Double.isFinite(seconds) && seconds > 0.0 ? seconds : 0.0;
+        } catch (NumberFormatException ignored) {
+            return 0.0;
+        }
+    }
+
+    private static int safeEnd(String text, int end) {
+        return end > 0 && end < text.length() && Character.isSurrogatePair(text.charAt(end - 1), text.charAt(end))
+                ? end - 1 : end;
+    }
+
+    static List<String> chunkPlainText(String text, int maxLen) {
         if (text == null || text.isBlank()) return Collections.emptyList();
         List<String> chunks = new ArrayList<>();
         int index = 0;
@@ -1392,6 +1187,8 @@ public class Alerts extends Handler {
                     end = newline;
                 }
             }
+            end = safeEnd(text, end);
+            if (end == index) end += 2; // A single supplementary character needs two units.
             String chunk = text.substring(index, end).trim();
             if (!chunk.isEmpty()) {
                 chunks.add(chunk);
@@ -1404,33 +1201,13 @@ public class Alerts extends Handler {
         return chunks;
     }
 
-    private static List<String> chunkCodeBlockText(String text, int maxLen) {
-        if (text == null || text.isBlank()) return Collections.emptyList();
-        int payloadMax = Math.max(1, maxLen - 8);
-        List<String> rawChunks = chunkPlainText(text, payloadMax);
-        List<String> codeChunks = new ArrayList<>(rawChunks.size());
-        boolean first = true;
-        for (String raw : rawChunks) {
-            String chunk = "```" + raw + "```";
-            if (first) {
-                String labeled = "Stack trace:\n" + chunk;
-                if (labeled.length() <= maxLen) {
-                    chunk = labeled;
-                }
-                first = false;
-            }
-            codeChunks.add(chunk);
-        }
-        return codeChunks;
-    }
-
-    private static String trimToLength(String input, int maxLen) {
+    static String trimToLength(String input, int maxLen) {
         if (input == null) return "";
         if (maxLen <= 0) return "";
         String trimmed = input.trim();
         if (trimmed.length() <= maxLen) return trimmed;
-        if (maxLen <= 3) return trimmed.substring(0, maxLen);
-        return trimmed.substring(0, maxLen - 3).trim() + "...";
+        if (maxLen <= 3) return trimmed.substring(0, safeEnd(trimmed, maxLen));
+        return trimmed.substring(0, safeEnd(trimmed, maxLen - 3)).trim() + "...";
     }
 
     private static LimitedText splitForLimit(String input, int maxLen) {
@@ -1445,19 +1222,12 @@ public class Alerts extends Handler {
             return new LimitedText(normalized, "");
         }
 
-        int rawLimit = maxLen <= 3 ? maxLen : maxLen - 3;
-        rawLimit = Math.max(0, rawLimit);
-        int splitIndex = Math.min(normalized.length(), rawLimit);
+        int splitIndex = safeEnd(normalized, maxLen <= 3 ? maxLen : maxLen - 3);
 
         String head = normalized.substring(0, splitIndex).trim();
         String tail = normalized.substring(splitIndex).trim();
 
-        String shown;
-        if (maxLen <= 3) {
-            shown = normalized.substring(0, Math.min(normalized.length(), maxLen));
-        } else {
-            shown = head + "...";
-        }
+        String shown = maxLen <= 3 ? head : head + "...";
         return new LimitedText(shown, tail);
     }
 
@@ -1472,17 +1242,425 @@ public class Alerts extends Handler {
         return "alert-" + entry.severity.getConfigValue() + "-" + stamp + ".txt";
     }
 
-    private static URI buildWebhookUri(String webhookUrl) {
-        String trimmed = webhookUrl.trim();
-        if (trimmed.isEmpty()) {
+    static URI buildWebhookUri(String webhookUrl) {
+        if (webhookUrl == null || webhookUrl.isBlank()) {
             throw new IllegalArgumentException("Webhook URL cannot be empty.");
         }
-        String withWait;
-        if (WAIT_QUERY.matcher(trimmed).find()) {
-            withWait = trimmed;
-        } else {
-            withWait = trimmed + (trimmed.contains("?") ? "&" : "?") + "wait=true";
+        String trimmed = webhookUrl.trim();
+        try {
+            URI uri = new URI(trimmed);
+            if ("https".equalsIgnoreCase(uri.getScheme()) && uri.getHost() != null && uri.getPort() <= 65535
+                    && uri.getRawUserInfo() == null && uri.getRawFragment() == null) {
+                String query = uri.getRawQuery();
+                if (query != null && WAIT_QUERY.matcher(query).find()) return uri;
+                String separator = query == null ? "?" : query.isEmpty() ? "" : "&";
+                return URI.create(trimmed + separator + "wait=true");
+            }
+        } catch (URISyntaxException ignored) {
+            // URI parsing errors include the supplied webhook token.
         }
-        return URI.create(withWait);
+        throw new IllegalArgumentException("Webhook URL must be a valid HTTPS URL with a host, without credentials or a fragment.");
+    }
+
+    /** One bounded queue shared by grouped and per-event delivery. */
+    static final class AlertQueue {
+        private static final long MAX_AGE = Duration.ofHours(2).toNanos();
+        private static final long GATHER = Duration.ofSeconds(2).toNanos();
+        private static final long REPEAT = Duration.ofSeconds(30).toNanos();
+        private static final int MAX_SOURCES = 5000;
+        private static final long MAX_BYTES = 16 * 1024 * 1024;
+        private static final int MAX_INLINE = 6;
+        private static final int MAX_EXAMPLES = 64;
+        private static final int INLINE_BODY = 420;
+        private static final int INLINE_EXCEPTION = 180;
+        private static final Pattern PREFIX = Pattern.compile("^\\[([\\w.-]{1,80})]\\s+");
+        private static final Pattern FRAME = Pattern.compile(
+                "^(?:at\\s+[^\\s(]+\\.[^.\\s(]+\\([^\\r\\n)]*\\)(?:\\s+~?\\[.*])?|\\.\\.\\. \\d+ (?:more|common frames omitted))$");
+
+        private record Sent(long when, Severity severity) {}
+        private final LongSupplier nanoTime;
+        private final boolean perEvent;
+        private final LinkedHashMap<String, Batch> pending = new LinkedHashMap<>();
+        // Delivery rotates failed sources to the back. Expiry and capacity eviction must still
+        // follow original arrival order, even for simultaneous records and retried batches.
+        private final TreeMap<Long, Batch> byAge = new TreeMap<>();
+        private long sequence;
+        private final LinkedHashMap<String, Sent> recent = new LinkedHashMap<>();
+        private long queuedBytes;
+        private long dropped;
+        private long expired;
+        private boolean closed;
+
+        private AlertQueue(LongSupplier nanoTime, boolean perEvent) {
+            this.nanoTime = nanoTime;
+            this.perEvent = perEvent;
+        }
+
+        // Prefer the plugin's actual logger. [JDA] and [WARN] are often sub-prefixes, not plugins.
+        static String source(String logger, String body) {
+            if (logger == null || logger.isBlank()) logger = "root";
+            if (logger.equalsIgnoreCase("root") || logger.equalsIgnoreCase("global")
+                    || logger.equalsIgnoreCase("Minecraft") || logger.equalsIgnoreCase("Server")
+                    || logger.equals("org.bukkit.Bukkit") || logger.startsWith("net.minecraft.")) {
+                var prefix = PREFIX.matcher(body);
+                if (prefix.find()) return prefix.group(1);
+            }
+            return logger;
+        }
+
+        // Some plugins log each line of printStackTrace as a separate ERROR without a Throwable.
+        static boolean isFrame(String body) {
+            var prefix = PREFIX.matcher(body);
+            int start = 0;
+            while (prefix.region(start, body.length()).lookingAt()) start = prefix.end();
+            return FRAME.matcher(body).region(start, body.length()).matches();
+        }
+
+        synchronized void offer(Payload payload, long timeMs) {
+            if (closed) return;
+            // Timestamp under the queue lock so concurrent captures are always in expiry order.
+            long now = nanoTime.getAsLong();
+            expirePending(now);
+            String key = payload.loggerName.toLowerCase(Locale.ROOT);
+            Batch batch = pending.computeIfAbsent(key, Batch::new);
+            queuedBytes += batch.add(new Queued(sequence++, now, timeMs, payload));
+            if (batch.records.size() == 1) byAge.put(batch.firstSequence(), batch);
+            enforceLimits();
+        }
+
+        // The sender owns the detached batch. Log threads can keep publishing during HTTP I/O.
+        synchronized Batch pollReady(long now) {
+            expirePending(now);
+            if (perEvent && !byAge.isEmpty()) {
+                // Detach one record in global arrival order, bypassing only the grouping delays.
+                Batch source = byAge.pollFirstEntry().getValue();
+                Batch single = new Batch(source.key);
+                single.add(source.records.getFirst());
+                queuedBytes -= source.removeFirst();
+                reindex(source);
+                return single;
+            }
+            var iterator = pending.values().iterator();
+            while (iterator.hasNext()) {
+                Batch batch = iterator.next();
+                if (now - batch.records.getFirst().queuedAt < GATHER) continue;
+                Sent last = recent.get(batch.key);
+                // A new error can bypass a warning's cooldown. A noisy plugin never blocks another.
+                if (last != null && now - last.when < REPEAT && batch.severity().ordinal() <= last.severity.ordinal()) continue;
+                iterator.remove();
+                byAge.remove(batch.firstSequence());
+                queuedBytes -= batch.bytes;
+                return batch;
+            }
+            return null;
+        }
+
+        synchronized void sent(Batch batch, long now) {
+            if (closed || perEvent) return;
+            recent.putLast(batch.key, new Sent(now, batch.severity()));
+            if (recent.size() > MAX_SOURCES) recent.pollFirstEntry();
+        }
+
+        synchronized void retry(Batch batch) {
+            if (closed) return;
+            long now = nanoTime.getAsLong();
+            expirePending(now);
+            expired += batch.expire(now);
+            // A completely expired fallback must not pass its render mode to a new report.
+            if (batch.records.isEmpty()) return;
+            Batch newer = pending.remove(batch.key);
+            if (newer != null) {
+                byAge.remove(newer.firstSequence());
+                queuedBytes -= newer.bytes;
+                newer.records.forEach(batch::add);
+            }
+            pending.put(batch.key, batch);
+            byAge.put(batch.firstSequence(), batch);
+            queuedBytes += batch.bytes;
+            enforceLimits();
+        }
+
+        private void expirePending(long now) {
+            while (!byAge.isEmpty() && byAge.firstEntry().getValue().hasExpired(now)) {
+                Batch batch = byAge.pollFirstEntry().getValue();
+                long before = batch.bytes;
+                expired += batch.expire(now);
+                queuedBytes -= before - batch.bytes;
+                reindex(batch);
+            }
+        }
+
+        private void reindex(Batch batch) {
+            if (batch.records.isEmpty()) pending.remove(batch.key);
+            else byAge.put(batch.firstSequence(), batch);
+        }
+
+        private void enforceLimits() {
+            while (pending.size() > MAX_SOURCES) {
+                Batch oldest = byAge.pollFirstEntry().getValue();
+                pending.remove(oldest.key);
+                queuedBytes -= oldest.bytes;
+                dropped += oldest.records.size();
+            }
+            while (queuedBytes > MAX_BYTES) {
+                Batch oldest = byAge.pollFirstEntry().getValue();
+                queuedBytes -= oldest.removeFirst();
+                dropped++;
+                reindex(oldest);
+            }
+        }
+
+        synchronized long drainDropped() {
+            long count = dropped;
+            dropped = 0;
+            return count;
+        }
+
+        synchronized long drainExpired() {
+            long count = expired;
+            expired = 0;
+            return count;
+        }
+
+        synchronized void close() {
+            closed = true;
+            pending.clear();
+            byAge.clear();
+            recent.clear();
+            queuedBytes = 0;
+        }
+
+        // Payloads match only if the entire trace matches. Each occurrence keeps its own
+        // monotonic deadline and original wall time, even for identical log messages.
+        private record Payload(Severity severity, String loggerName, String body, String exceptionSummary,
+                               String stackTrace, boolean frame) {
+            long sizeBytes() {
+                return 192L + 2L * (loggerName.length() + body.length() + exceptionSummary.length() + stackTrace.length());
+            }
+
+            AlertMessage message(long timeMs) {
+                return new AlertMessage(severity, loggerName, body, exceptionSummary, stackTrace, timeMs);
+            }
+        }
+
+        private record Queued(long sequence, long queuedAt, long timeMs, Payload payload) {}
+
+        static final class Batch {
+            private static final long OCCURRENCE_BYTES = 64;
+            private final String key;
+            private final ArrayDeque<Queued> records = new ArrayDeque<>();
+            private final Map<Payload, Queued> latest = new HashMap<>();
+            private final int[] levels = new int[Severity.values().length];
+            private long bytes;
+            private RenderMode mode = RenderMode.EMBED;
+
+            private Batch(String key) {
+                this.key = key;
+            }
+
+            private long firstSequence() {
+                return records.getFirst().sequence;
+            }
+
+            private long add(Queued record) {
+                Queued prior = latest.get(record.payload);
+                long size = OCCURRENCE_BYTES;
+                if (prior == null) size += record.payload.sizeBytes();
+                else record = new Queued(record.sequence, record.queuedAt, record.timeMs, prior.payload);
+                latest.put(record.payload, record);
+                records.addLast(record);
+                if (!record.payload.frame) levels[record.payload.severity.ordinal()]++;
+                bytes += size;
+                return size;
+            }
+
+            private long removeFirst() {
+                Queued record = records.removeFirst();
+                if (!record.payload.frame) levels[record.payload.severity.ordinal()]--;
+                long size = OCCURRENCE_BYTES;
+                // FIFO removal releases the shared payload only with its final occurrence.
+                if (latest.remove(record.payload, record)) size += record.payload.sizeBytes();
+                bytes -= size;
+                return size;
+            }
+
+            private boolean hasExpired(long now) {
+                return !records.isEmpty() && now - records.getFirst().queuedAt >= MAX_AGE;
+            }
+
+            private int expire(long now) {
+                int before = records.size();
+                while (hasExpired(now)) removeFirst();
+                return before - records.size();
+            }
+
+            private Severity severity() {
+                if (levels[Severity.ERROR.ordinal()] > 0) return Severity.ERROR;
+                if (levels[Severity.WARN.ordinal()] > 0) return Severity.WARN;
+                if (levels[Severity.INFO.ordinal()] > 0) return Severity.INFO;
+                return records.getFirst().payload.severity;
+            }
+
+            // Build summaries outside the queue lock, using only the surviving records.
+            private AlertMessage render() {
+                Queued first = records.getFirst();
+                if (records.size() == 1 && !first.payload.frame) return first.payload.message(first.timeMs);
+                Report report = new Report(first, severity());
+                for (Queued record : records) report.add(record);
+                return report.render();
+            }
+        }
+
+        private static final class Example {
+            final AlertMessage event;
+            long count = 1;
+            long lastTime;
+
+            Example(AlertMessage event) {
+                this.event = event;
+                lastTime = event.timeMs;
+            }
+        }
+
+        private static final class Report {
+            private final String logger;
+            private final Severity severity;
+            private final Map<Severity, Long> counts = new EnumMap<>(Severity.class);
+            private final List<Example> examples = new ArrayList<>();
+            private final StringBuilder frames = new StringBuilder();
+            private long firstTime;
+            private long lastTime;
+            private long frameCount;
+            private long total;
+
+            private Report(Queued first, Severity severity) {
+                logger = first.payload.loggerName;
+                firstTime = lastTime = first.timeMs;
+                this.severity = severity;
+            }
+
+            private void add(Queued record) {
+                total++;
+                firstTime = Math.min(firstTime, record.timeMs);
+                lastTime = Math.max(lastTime, record.timeMs);
+                Payload event = record.payload;
+                if (event.frame) {
+                    frameCount++;
+                    appendFrames(event.body);
+                    return;
+                }
+                counts.merge(event.severity, 1L, Long::sum);
+                sample(event, record.timeMs);
+            }
+
+            private void appendFrames(CharSequence text) {
+                int left = MAX_SECTION_CHARS - frames.length();
+                if (left <= 0) return;
+                int length = Math.min(left - 1, text.length());
+                if (length > 0 && Character.isHighSurrogate(text.charAt(length - 1))) length--;
+                frames.append(text, 0, length).append('\n');
+            }
+
+            private void sample(Payload event, long timeMs) {
+                int position = 0;
+                for (Example example : examples) {
+                    AlertMessage prior = example.event;
+                    if (prior.severity == event.severity) {
+                        if (prior.body.equals(event.body) && prior.exceptionSummary.equals(event.exceptionSummary)) {
+                            example.count++;
+                            example.lastTime = Math.max(example.lastTime, timeMs);
+                            return;
+                        }
+                    }
+                    if (prior.severity.ordinal() >= event.severity.ordinal()) position++;
+                }
+                // Keep examples sorted by severity. Rotate the latest slot at this level. For a
+                // new level, reclaim a middle slot without losing the first or last issue at any level.
+                if (examples.size() == MAX_EXAMPLES) {
+                    int victim = position - 1;
+                    if (position < 2 || examples.get(position - 2).event.severity != event.severity) {
+                        victim = examples.size() - 2;
+                        while (victim > 0 && examples.get(victim - 1).event.severity != examples.get(victim + 1).event.severity) {
+                            victim--;
+                        }
+                    }
+                    examples.remove(victim);
+                    if (victim < position) position--;
+                }
+                examples.add(position, new Example(event.message(timeMs)));
+            }
+
+            private List<Example> preview() {
+                if (examples.size() <= MAX_INLINE) return examples;
+                // Include the start and latest development at each level, then the most frequent issues.
+                var selected = new HashSet<Example>();
+                for (Severity level : counts.keySet()) {
+                    Example latest = null;
+                    for (Example e : examples) {
+                        if (e.event.severity != level) continue;
+                        if (latest == null) selected.add(e);
+                        if (latest == null || e.lastTime >= latest.lastTime) latest = e;
+                    }
+                    if (latest != null) selected.add(latest);
+                }
+                examples.stream().filter(e -> !selected.contains(e))
+                        .sorted(Comparator.comparingLong((Example e) -> e.count).reversed())
+                        .limit(MAX_INLINE - selected.size()).forEach(selected::add);
+                return examples.stream().filter(selected::contains).toList();
+            }
+
+            private String details() {
+                StringBuilder out = new StringBuilder("Messages by severity (UTC)\n");
+                long omitted = total - frameCount;
+                for (Example example : examples) {
+                    AlertMessage event = example.event;
+                    omitted -= example.count;
+                    out.append('\n').append(event.severity.getLabel()).append(" ×").append(example.count)
+                            .append("  ").append(formatTime(event.timeMs));
+                    if (event.timeMs != example.lastTime) out.append(" → ").append(formatTime(example.lastTime));
+                    out.append('\n').append(event.body).append('\n');
+                    if (!event.exceptionSummary.isBlank()) out.append(event.exceptionSummary).append('\n');
+                }
+                if (omitted > 0) out.append('\n').append(omitted).append(" records beyond the sample limit.\n");
+                return out.toString();
+            }
+
+            AlertMessage render() {
+                StringJoiner summary = new StringJoiner(" · ");
+                for (Severity level : List.of(Severity.ERROR, Severity.WARN, Severity.INFO)) {
+                    if (counts.containsKey(level)) summary.add(counts.get(level) + " " + level.getLabel());
+                }
+                if (frameCount > 0) summary.add(frameCount + (frameCount == 1 ? " stack frame" : " stack frames"));
+                StringBuilder body = new StringBuilder("**").append(summary).append("**");
+                List<Example> preview = preview();
+                boolean needsDetails = examples.size() > preview.size();
+                StringBuilder traces = new StringBuilder();
+                long remaining = total - frameCount;
+                for (Example example : preview) {
+                    AlertMessage event = example.event;
+                    remaining -= example.count;
+                    body.append("\n\n**").append(event.severity.getLabel());
+                    if (example.count > 1) body.append(" ×").append(example.count);
+                    needsDetails |= event.body.length() > INLINE_BODY || event.exceptionSummary.length() > INLINE_EXCEPTION;
+                    body.append("** ").append(trimToLength(event.body, INLINE_BODY));
+                    if (!event.exceptionSummary.isBlank()) {
+                        body.append("\n").append(trimToLength(event.exceptionSummary, INLINE_EXCEPTION));
+                    }
+                }
+                if (remaining > 0) body.append("\n\n").append(remaining).append(" more records grouped.");
+                for (Example example : examples) {
+                    AlertMessage event = example.event;
+                    if (traces.length() >= MAX_SECTION_CHARS) break;
+                    if (!event.stackTrace.isBlank()) {
+                        traces.append(event.severity.getLabel()).append(": ").append(trimToLength(event.body, 200))
+                                .append('\n').append(event.stackTrace).append("\n\n");
+                    }
+                }
+                traces.append(frames);
+                return new AlertMessage(severity, logger, body.toString(), "",
+                        trimToLength(traces.toString(), MAX_SECTION_CHARS), firstTime,
+                        lastTime, needsDetails ? details() : "");
+            }
+        }
     }
 }

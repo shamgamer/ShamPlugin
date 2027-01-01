@@ -1,11 +1,12 @@
 package dev.shoam.streaks;
 
+import dev.shoam.streaks.LoginStreakManager.GraceOverrideResolver;
 import net.luckperms.api.LuckPerms;
 import net.luckperms.api.model.user.User;
 import net.luckperms.api.model.user.UserManager;
 import org.bukkit.Server;
 
-import java.util.Locale;
+import dev.shoam.NumericPermission;
 import java.util.Map;
 import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
@@ -50,34 +51,12 @@ final class LuckPermsGraceOverrideResolver implements GraceOverrideResolver {
         return resolveGraceOverride(user.getCachedData().getPermissionData().getPermissionMap());
     }
 
-    private int resolveGraceOverride(Map<String, Boolean> permissionMap) {
-        int override = -1;
-
-        for (Map.Entry<String, Boolean> entry : permissionMap.entrySet()) {
-            if (!Boolean.TRUE.equals(entry.getValue())) {
-                continue;
-            }
-
-            String permission = entry.getKey();
-            if (permission == null) {
-                continue;
-            }
-
-            String normalized = permission.toLowerCase(Locale.ROOT);
-            if (!normalized.startsWith(GRACE_PERMISSION_PREFIX)) {
-                continue;
-            }
-
-            String suffix = normalized.substring(GRACE_PERMISSION_PREFIX.length());
-            try {
-                int parsed = Integer.parseInt(suffix);
-                if (parsed >= 0) {
-                    override = Math.max(override, parsed);
-                }
-            } catch (NumberFormatException ignored) {
-            }
+    static int resolveGraceOverride(Map<String, Boolean> permissions) {
+        int highest = -1;
+        for (var entry : permissions.entrySet()) {
+            if (Boolean.TRUE.equals(entry.getValue()))
+                highest = Math.max(highest, NumericPermission.parse(entry.getKey(), GRACE_PERMISSION_PREFIX));
         }
-
-        return override;
+        return highest;
     }
 }

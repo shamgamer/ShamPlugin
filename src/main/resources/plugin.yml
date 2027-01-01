@@ -9,6 +9,7 @@ softdepend:
   - PlaceholderAPI
   - AxRewards
   - LuckPerms
+  - floodgate
 
 commands:
   sham:
@@ -36,18 +37,6 @@ commands:
     permission: shamplugin.streak
     permission-message: You do not have permission to use this command.
 
-  streaktop:
-    description: Shows login streak leaderboard
-    usage: /streaktop
-    permission: shamplugin.streak
-    permission-message: You do not have permission to use this command.
-
-  higheststreaktop:
-    description: Shows highest streak leaderboard
-    usage: /higheststreaktop
-    permission: shamplugin.streak
-    permission-message: You do not have permission to use this command.
-
 permissions:
 
   shamplugin.map:
@@ -71,7 +60,7 @@ permissions:
     default: false
 
   shamplugin.streak:
-    description: Allows usage of /streak, /sham streak, /streaktop and /higheststreaktop
+    description: Allows usage of /streak, /sham streak, and the configured streak leaderboard commands
     default: true
 
   shamplugin.graces:

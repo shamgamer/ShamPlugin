@@ -16,7 +16,6 @@ import java.net.http.HttpResponse;
 import java.nio.charset.StandardCharsets;
 import java.time.Duration;
 import java.util.ArrayList;
-import java.util.Comparator;
 import java.util.List;
 import java.util.regex.Pattern;
 
@@ -26,8 +25,10 @@ public final class UpdateChecker implements Runnable {
 
     private final Manager plugin;
     private final HttpClient http;
+    private final UpdateLoginNotifier notifier;
 
-    public UpdateChecker(Manager plugin) {
+    UpdateChecker(Manager plugin, UpdateLoginNotifier notifier) {
+        this.notifier = notifier;
         this.plugin = plugin;
         this.http = HttpClient.newBuilder()
                 .connectTimeout(Duration.ofSeconds(5))
@@ -77,23 +78,7 @@ public final class UpdateChecker implements Runnable {
                 return;
             }
 
-            // pick the newest acceptable version by date_published
-            List<JsonObject> candidates = new ArrayList<>();
-            for (JsonElement v : arr) {
-                if (!(v instanceof JsonObject obj)) continue;
-                String type = text(obj, "version_type");
-                if (!includePrerelease && !"release".equalsIgnoreCase(type)) continue;
-                candidates.add(obj);
-            }
-            if (candidates.isEmpty()) {
-                plugin.clearUpdateAvailable();
-                return;
-            }
-
-            JsonObject latest = candidates.stream()
-                    .max(Comparator.comparing(a -> text(a, "date_published")))
-                    .orElse(null);
-            //noinspection ConstantValue
+            JsonObject latest = selectLatestVersion(arr, includePrerelease);
             if (latest == null) {
                 plugin.clearUpdateAvailable();
                 return;
@@ -112,7 +97,7 @@ public final class UpdateChecker implements Runnable {
             }
 
             // Prefer a direct file download URL; fall back to plugin.yml website if missing.
-            String downloadUrl = extractFirstFileUrl(latest);
+            String downloadUrl = downloadUrl(latest);
             String projectPage = plugin.getPluginMeta().getWebsite(); // from plugin.yml
             if ((downloadUrl == null || downloadUrl.isBlank()) && projectPage != null && !projectPage.isBlank()) {
                 downloadUrl = projectPage.trim();
@@ -140,12 +125,8 @@ public final class UpdateChecker implements Runnable {
                 if (notifyConsole) plugin.getLogger().warning(consoleMsg);
 
                 if (notifyOps) {
-                    String[] lines = playerMsg.split("\n");
-                    for (Player p : Bukkit.getOnlinePlayers()) {
-                        if (p.isOp()) {
-                            p.sendMessage(lines);
-                        }
-                    }
+                    var update = new Manager.Update(latestNumber, playerMsg);
+                    for (Player p : Bukkit.getOnlinePlayers()) notifier.sendOnce(p, update);
                 }
             });
 
@@ -155,20 +136,50 @@ public final class UpdateChecker implements Runnable {
         }
     }
 
-    private static String extractFirstFileUrl(JsonObject versionNode) {
+    static JsonObject selectLatestVersion(JsonArray versions, boolean includePrerelease) {
+        JsonObject latest = null;
+        Version latestVersion = null;
+        for (JsonElement element : versions) {
+            if (!(element instanceof JsonObject candidate)) continue;
+            if (!includePrerelease && !"release".equalsIgnoreCase(text(candidate, "version_type"))) continue;
+            String number = text(candidate, "version_number");
+            if (!CORE_VERSION.matcher(number.trim()).find()) continue;
+
+            Version version;
+            try {
+                version = Version.parse(number);
+            } catch (NumberFormatException ignored) {
+                continue;
+            }
+            int comparison = latestVersion == null ? 1 : version.compareTo(latestVersion);
+            if (comparison > 0 || (comparison == 0
+                    && text(candidate, "date_published").compareTo(text(latest, "date_published")) > 0)) {
+                latest = candidate;
+                latestVersion = version;
+            }
+        }
+        return latest;
+    }
+
+    static String downloadUrl(JsonObject versionNode) {
         if (versionNode == null) return null;
         JsonElement filesElement = versionNode.get("files");
         if (!(filesElement instanceof JsonArray files) || files.isEmpty()) return null;
 
-        if (!(files.get(0) instanceof JsonObject first)) return null;
-
-        String url = text(first, "url");
-        return url.isBlank() ? null : url;
+        String fallback = null;
+        for (JsonElement item : files) {
+            if (!(item instanceof JsonObject file)) continue;
+            String url = text(file, "url");
+            if (url.isBlank()) continue;
+            if (Boolean.parseBoolean(text(file, "primary"))) return url;
+            if (fallback == null) fallback = url;
+        }
+        return fallback;
     }
 
     private static String text(JsonObject obj, String key) {
         JsonElement element = obj.get(key);
-        return element != null && !element.isJsonNull() ? element.getAsString() : "";
+        return element != null && element.isJsonPrimitive() ? element.getAsString() : "";
     }
 
     private static String buildModrinthVersionsUrl(String projectId, List<String> loaders, String mcVersion) {
@@ -282,18 +293,7 @@ public final class UpdateChecker implements Runnable {
         }
     }
 
-    private static final class PreRelease implements Comparable<PreRelease> {
-        // rank: dev(0) < alpha(1) < beta(2) < rc(3) < unknown(4)
-        final int rank;
-        final int number;
-        final String raw;
-
-        private PreRelease(int rank, int number, String raw) {
-            this.rank = rank;
-            this.number = number;
-            this.raw = raw;
-        }
-
+    private record PreRelease(int rank, int number, String raw) implements Comparable<PreRelease> {
         static PreRelease parse(String s) {
             String raw = (s == null) ? "" : s.trim();
             String lower = raw.replace('_', '.').toLowerCase();

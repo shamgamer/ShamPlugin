@@ -1,18 +1,19 @@
 package dev.shoam;
 
 import org.bukkit.Bukkit;
+import org.bukkit.entity.Player;
 import org.bukkit.event.EventHandler;
 import org.bukkit.event.Listener;
 import org.bukkit.event.player.PlayerJoinEvent;
 
+import java.util.HashSet;
 import java.util.Set;
 import java.util.UUID;
-import java.util.concurrent.ConcurrentHashMap;
 
 public final class UpdateLoginNotifier implements Listener {
     private final Manager plugin;
 
-    private final Set<UUID> notifiedThisVersion = ConcurrentHashMap.newKeySet();
+    private final Set<UUID> notifiedThisVersion = new HashSet<>();
     private String lastVersion;
 
     public UpdateLoginNotifier(Manager plugin) {
@@ -26,26 +27,26 @@ public final class UpdateLoginNotifier implements Listener {
         var player = event.getPlayer();
         if (!player.isOp()) return;
 
-        String version = plugin.getUpdateAvailableVersion();
-        String msg = plugin.getUpdateAvailableMessage();
-        if (version == null || msg == null || msg.isBlank()) return;
-
-        // If a new latest version is detected, reset per-player notification tracking.
-        if (lastVersion == null || !lastVersion.equals(version)) {
-            lastVersion = version;
-            notifiedThisVersion.clear();
-        }
-
-        // Only schedule if this OP hasn't been notified yet
-        if (!notifiedThisVersion.add(player.getUniqueId())) return;
+        var update = plugin.availableUpdate();
+        if (update == null || update.version() == null || update.message() == null || update.message().isBlank()) return;
+        if (update.version().equals(lastVersion) && notifiedThisVersion.contains(player.getUniqueId())) return;
 
         long delayTicks = plugin.getConfig().getLong(
                 "update-checker.notify-ops-on-login-delay-ticks", 30L
         );
 
-        Bukkit.getScheduler().runTaskLater(plugin, () -> {
-            if (!player.isOnline()) return;
-            player.sendMessage("§e" + msg);
-        }, delayTicks);
+        Bukkit.getScheduler().runTaskLater(plugin, () -> sendOnce(player, update), delayTicks);
+    }
+
+    // Both paths run on the server thread. A delayed login may race the periodic check.
+    void sendOnce(Player player, Manager.Update update) {
+        if (!update.equals(plugin.availableUpdate()) || !player.isOnline() || !player.isOp()) return;
+        if (!update.version().equals(lastVersion)) {
+            lastVersion = update.version();
+            notifiedThisVersion.clear();
+        }
+        if (notifiedThisVersion.contains(player.getUniqueId())) return;
+        player.sendMessage("§e" + update.message());
+        notifiedThisVersion.add(player.getUniqueId());
     }
 }

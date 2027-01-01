@@ -14,7 +14,6 @@
 
 ## Features (configurable):
 * Discord Webhook Alerts For Errors and Warns
-* Automatic Restarts (deprecated will be removed in plugin version 27.1)
 * Custom /help command
 * Custom /map command
 * Server Uptime Tracking
@@ -38,3 +37,4 @@ No AI art will ever be used for this project.
 * PlaceholderAPI
 * AxRewards
 * LuckPerms
+* Floodgate

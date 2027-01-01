@@ -4,17 +4,23 @@ import com.google.gson.Gson;
 import com.google.gson.JsonArray;
 import com.google.gson.JsonElement;
 import com.google.gson.JsonObject;
+import io.papermc.paper.ServerBuildInfo;
 import org.bukkit.Bukkit;
 import org.bukkit.plugin.Plugin;
 import io.papermc.paper.plugin.configuration.PluginMeta;
 import org.bukkit.plugin.java.JavaPlugin;
 
+import java.io.IOException;
+import java.io.InputStreamReader;
 import java.net.URI;
 import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
+import java.nio.charset.StandardCharsets;
 import java.time.Duration;
+import java.util.ArrayList;
 import java.util.LinkedHashSet;
+import java.util.List;
 import java.util.Set;
 
 public class VersionSupportChecker {
@@ -43,7 +49,7 @@ public class VersionSupportChecker {
     public void logStartupReport(boolean debug) {
         if (debug) {
             plugin.getLogger().info("Server version: " + Bukkit.getVersion());
-            plugin.getLogger().info("Minecraft version: " + Bukkit.getVersion().split("-")[0]);
+            plugin.getLogger().info("Minecraft version: " + minecraftVersionId());
             plugin.getLogger().info("Bukkit API version: " + Bukkit.getBukkitVersion());
         }
 
@@ -51,22 +57,26 @@ public class VersionSupportChecker {
         Set<String> requiredDependencies = new LinkedHashSet<>(meta.getPluginDependencies());
         Set<String> optionalDependencies = new LinkedHashSet<>(meta.getPluginSoftDependencies());
 
-        if (debug) { // under debug until required dependencies are added to pom.xml
-            logDependencies("Required dependency", requiredDependencies, true);
-        }
+        logDependencies("Required dependency", requiredDependencies, true);
         logDependencies("Optional dependency", optionalDependencies, false);
+        if (plugin.getConfig().getBoolean("axrewards.login-streaks.reward-placeholders-enabled", false)
+                && !plugin.getConfig().getBoolean("axrewards.login-streaks.enabled", true)) {
+            plugin.getLogger().warning("Reward placeholders are unavailable: enable axrewards.login-streaks.enabled"
+                    + " in config.yml and restart, or disable axrewards.login-streaks.reward-placeholders-enabled.");
+        }
 
         checkMinecraftVersionSupport(debug);
     }
 
     private void checkMinecraftVersionSupport(boolean debug) {
         String pluginVersion = plugin.getPluginMeta().getVersion().split("\\s+", 2)[0];
-        String minecraftVersion = Bukkit.getVersion().split("-")[0];
+        String minecraftVersion = minecraftVersionId();
         debug(debug, "Starting compatibility lookup: plugin version '" + plugin.getPluginMeta().getVersion()
                 + "' -> '" + pluginVersion + "', Server version '" + Bukkit.getVersion()
                 + "' -> Minecraft '" + minecraftVersion + "'.");
 
         Bukkit.getScheduler().runTaskAsynchronously(plugin, () -> {
+            JsonObject remote = new JsonObject();
             try {
                 debug(debug, "Requesting version support data from " + VERSION_SUPPORT_URL + ".");
                 HttpRequest request = HttpRequest.newBuilder(URI.create(VERSION_SUPPORT_URL))
@@ -78,24 +88,34 @@ public class VersionSupportChecker {
                 HttpResponse<String> response = httpClient.send(request, HttpResponse.BodyHandlers.ofString());
                 debug(debug, "Version support request completed with HTTP " + response.statusCode() + ".");
 
-                if (response.statusCode() != 200) {
-                    plugin.getLogger().warning("Could not retrieve ShamPlugin version support data (HTTP "
-                            + response.statusCode() + ").");
-                    return;
-                }
-
-                JsonElement parsed = JSON.fromJson(response.body(), JsonElement.class);
-                if (!(parsed instanceof JsonObject versions)) {
-                    debug(debug, "Version support data has an unexpected format (expected a JSON object).");
-                    return;
-                }
-
-                reportCompatibility(versions, pluginVersion, minecraftVersion, debug);
+                if (response.statusCode() != 200) throw new IOException("HTTP " + response.statusCode());
+                remote = JSON.fromJson(response.body(), JsonElement.class).getAsJsonObject();
             } catch (Exception e) {
                 plugin.getLogger().warning("Could not retrieve ShamPlugin version support data: " + e.getMessage());
                 debug(debug, "Compatibility lookup failed with " + e.getClass().getSimpleName() + ".");
             }
+            try {
+                JsonObject versions = supportData(remote, pluginVersion);
+                if (versions != remote) debug(debug, "Using bundled compatibility data for " + pluginVersion + ".");
+                if (!versions.isEmpty()) reportCompatibility(versions, pluginVersion, minecraftVersion, debug);
+            } catch (IOException | RuntimeException e) {
+                plugin.getLogger().warning("Could not read version support data: " + e.getMessage());
+            }
         });
+    }
+
+    // A release can reach servers before its compatibility entry reaches the remote branch.
+    static JsonObject supportData(JsonObject remote, String version) throws IOException {
+        if (remote.has(version)) return remote;
+        try (var stream = VersionSupportChecker.class.getResourceAsStream("/versions.json")) {
+            if (stream == null) return remote;
+            var bundled = JSON.fromJson(new InputStreamReader(stream, StandardCharsets.UTF_8), JsonObject.class);
+            return bundled.has(version) ? bundled : remote;
+        }
+    }
+
+    private String minecraftVersionId() {
+        return ServerBuildInfo.buildInfo().minecraftVersionId();
     }
 
     private void reportCompatibility(JsonObject versions, String pluginVersion, String minecraftVersion, boolean debug) {
@@ -242,21 +262,40 @@ public class VersionSupportChecker {
 
     private void logDependencies(String type, Set<String> dependencies, boolean required) {
         if (dependencies.isEmpty()) {
-            plugin.getLogger().info(type + "s: none declared in plugin.yml.");
+            plugin.getLogger().info("No " + (required ? "required" : "optional") + " dependencies declared in plugin.yml.");
             return;
         }
 
         for (String dependencyName : dependencies) {
             Plugin dependency = Bukkit.getPluginManager().getPlugin(dependencyName);
-            if (dependency == null) {
-                String status = required ? "MISSING" : "not installed";
-                plugin.getLogger().warning(type + " '" + dependencyName + "': " + status + ".");
+            if (dependency == null || !dependency.isEnabled()) {
+                String status = dependency == null ? "not installed" : "installed but disabled (version "
+                        + dependency.getPluginMeta().getVersion() + ")";
+                String features = affectedFeatures(dependencyName);
+                String message = type + " '" + dependencyName + "': " + status + "."
+                        + (features.isEmpty() ? "" : " Affected features: " + features + ".")
+                        + (required || !features.isEmpty() ? " " + (dependency == null ? "Install " : "Enable ")
+                        + dependencyName + " and restart the server." : "");
+                if (required || !features.isEmpty()) plugin.getLogger().warning(message);
+                else plugin.getLogger().info(message);
                 continue;
             }
 
-            String status = dependency.isEnabled() ? "installed and enabled" : "installed but disabled";
-            plugin.getLogger().info(type + " '" + dependencyName + "': " + status
+            plugin.getLogger().info(type + " '" + dependencyName + "': installed and enabled"
                     + " (version " + dependency.getPluginMeta().getVersion() + ").");
         }
+    }
+
+    private String affectedFeatures(String dependency) {
+        var config = plugin.getConfig();
+        List<String> features = new ArrayList<>();
+        if ((dependency.equals("PlaceholderAPI") || dependency.equals("AxRewards"))
+                && config.getBoolean("axrewards.login-reminder.enabled", true)) features.add("login reward reminders");
+        if (!config.getBoolean("axrewards.login-streaks.enabled", true)) return String.join(", ", features);
+        if (dependency.equals("PlaceholderAPI")
+                && config.getBoolean("axrewards.login-streaks.reward-placeholders-enabled", false)) features.add("reward placeholders (%shamplugin_reward_<type>%)");
+        if (dependency.equals("LuckPerms")) features.add("offline grace permission overrides (using configured default grace)");
+        if (dependency.equals("floodgate")) features.add("Bedrock identity/account-link support");
+        return String.join(", ", features);
     }
 }

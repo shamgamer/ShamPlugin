@@ -16,12 +16,10 @@ import java.io.IOException;
 import java.io.OutputStreamWriter;
 import java.nio.channels.FileChannel;
 import java.nio.charset.StandardCharsets;
-import java.nio.file.DirectoryStream;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
 import java.nio.file.StandardOpenOption;
-import java.nio.file.attribute.BasicFileAttributes;
 import java.time.*;
 import java.time.temporal.WeekFields;
 import java.util.*;
@@ -30,7 +28,6 @@ import java.util.concurrent.Executors;
 import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
-import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.logging.Level;
 
@@ -43,7 +40,7 @@ import java.util.logging.Level;
 
  * Config keys:
  * uptime:
- *   flush-interval-seconds: 1
+ *   flush-interval-seconds: 30
  *   retention-days: -1   # -1 = keep forever
  *   merge-gap-ms: 1000
  */
@@ -67,6 +64,10 @@ public class UptimeTracker {
     private int flushTaskId = -1;
     private final AtomicBoolean started = new AtomicBoolean(false);
     private final AtomicBoolean closing = new AtomicBoolean(false);
+    // Background writes must never acquire the tracker monitor while holding this lock.
+    private final Object writeLock = new Object();
+    // Guarded by writeLock after startup. In-memory recovery can succeed while replacement fails.
+    private boolean mainHistoryValid;
 
     // Single-threaded executor for async writes (coalesced)
     private final ExecutorService saveExecutor = Executors.newSingleThreadExecutor(r -> {
@@ -77,13 +78,11 @@ public class UptimeTracker {
 
     // Coalescing saver state
     private final AtomicBoolean saveScheduled = new AtomicBoolean(false);
-    private final AtomicLong saveSeq = new AtomicLong(0);
-    private final AtomicLong saveWrittenSeq = new AtomicLong(0);
-    private final AtomicReference<String> latestYaml = new AtomicReference<>("");
+    private final AtomicReference<YamlConfiguration> pendingSave = new AtomicReference<>();
 
     // defaults (overridable via config)
-    private static final int DEFAULT_FLUSH_SECONDS = 1;
-    private static final int DEFAULT_RETENTION_DAYS = 370;
+    private static final int DEFAULT_FLUSH_SECONDS = 30;
+    private static final int DEFAULT_RETENTION_DAYS = -1;
     private static final long DEFAULT_MERGE_GAP_MS = 1000L;
 
     public UptimeTracker(JavaPlugin plugin) {
@@ -103,100 +102,62 @@ public class UptimeTracker {
             }
         }
 
-        // If the main file is missing/empty, try to recover from a leftover tmp file first.
-        recoverFromTempIfNeeded();
-
-        // Cleanup old leftover temp files (hygiene).
-        cleanupLeftoverTempFiles();
-
         loadConfigRobust();
     }
 
-    /**
-     * If uptime.yml is missing or 0 bytes, try to recover from the newest uptime.yml.*.tmp in the same directory.
-     */
-    private void recoverFromTempIfNeeded() {
-        try {
-            Path parent = dataFile.toPath().getParent();
-            if (parent == null) return;
-
-            boolean mainMissingOrEmpty = !dataFile.exists() || Files.size(dataFile.toPath()) == 0;
-            if (!mainMissingOrEmpty) return;
-
-            List<Path> candidates = new ArrayList<>();
-            DirectoryStream.Filter<Path> filter = entry -> {
-                String name = entry.getFileName().toString();
-                return name.startsWith(dataFile.getName() + ".") && name.endsWith(".tmp");
-            };
-
-            try (DirectoryStream<Path> ds = Files.newDirectoryStream(parent, filter)) {
-                for (Path p : ds) candidates.add(p);
-            }
-
-            if (candidates.isEmpty()) return;
-
-            candidates.sort((a, b) -> {
-                try {
-                    return Long.compare(Files.getLastModifiedTime(b).toMillis(), Files.getLastModifiedTime(a).toMillis());
-                } catch (Exception e) {
-                    return 0;
-                }
-            });
-
-            for (Path tmp : candidates) {
-                try {
-                    YamlConfiguration test = new YamlConfiguration();
-                    test.load(tmp.toFile());
-                    if (isConfigSane(test)) {
-                        // Move tmp into place as the main file
-                        try {
-                            Files.move(tmp, dataFile.toPath(), StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING);
-                        } catch (java.nio.file.AtomicMoveNotSupportedException amnse) {
-                            Files.move(tmp, dataFile.toPath(), StandardCopyOption.REPLACE_EXISTING);
-                        }
-                        plugin.getLogger().warning("[Uptime] Recovered uptime.yml from temp file: " + tmp.getFileName());
-                        return;
-                    }
-                } catch (Exception ignored) {
-                }
-            }
-        } catch (Exception ignored) {
-        }
+    private File[] tempFiles() {
+        File[] files = plugin.getDataFolder().listFiles((dir, name) ->
+                name.startsWith(dataFile.getName() + ".") && name.endsWith(".tmp"));
+        return files == null ? new File[0] : files;
     }
 
-    /**
-     * Remove leftover temp files matching uptime.yml.*.tmp that are old enough to be considered stale.
-     */
-    private void cleanupLeftoverTempFiles() {
-        try {
-            Path parent = dataFile.toPath().getParent();
-            if (parent == null) return;
+    private List<File> recoveryCandidates() {
+        var candidates = new ArrayList<>(Arrays.asList(tempFiles()));
+        candidates.sort(Comparator.comparingLong(File::lastModified).reversed());
+        candidates.addAll(List.of(bak1.toFile(), bak2.toFile(), bak3.toFile()));
+        return candidates;
+    }
 
-            DirectoryStream.Filter<Path> filter = entry -> {
-                String name = entry.getFileName().toString();
-                return name.startsWith(dataFile.getName() + ".") && name.endsWith(".tmp");
-            };
-
-            try (DirectoryStream<Path> ds = Files.newDirectoryStream(parent, filter)) {
-                for (Path p : ds) {
-                    try {
-                        BasicFileAttributes attrs = Files.readAttributes(p, BasicFileAttributes.class);
-                        long ageMs = System.currentTimeMillis() - attrs.lastModifiedTime().toMillis();
-                        // delete files older than 5 minutes (more conservative)
-                        if (ageMs > Duration.ofMinutes(5).toMillis()) {
-                            Files.deleteIfExists(p);
-                        }
-                    } catch (Exception ignored) {
-                    }
-                }
+    private YamlConfiguration recoverHistory() {
+        // Compare the newest valid temp with the first valid backup in rotation order.
+        File source = null;
+        YamlConfiguration history = null;
+        for (File file : recoveryCandidates()) {
+            if (!file.isFile() || file.length() == 0) continue;
+            boolean temp = file.getName().endsWith(".tmp");
+            if (temp && source != null) continue;
+            var candidate = tryLoadYaml(file);
+            if (!isConfigSane(candidate)) continue;
+            if (source == null || file.lastModified() > source.lastModified()) {
+                source = file;
+                history = candidate;
             }
-        } catch (Exception ignored) {
+            if (!temp) break;
+        }
+        if (source == null) return null;
+        try {
+            if (source.getName().endsWith(".tmp")) replaceMain(source.toPath());
+            else writeAtomicYamlSnapshot(history.saveToString(), false);
+            plugin.getLogger().warning("[Uptime] Recovered uptime.yml from " + source.getName());
+        } catch (IOException | SecurityException e) {
+            plugin.getLogger().log(Level.WARNING, "[Uptime] Could not restore " + source.getName()
+                    + ". Keeping recovered history in memory.", e);
+        }
+        return history;
+    }
+
+    private void cleanupLeftoverTempFiles() {
+        long cutoff = System.currentTimeMillis() - Duration.ofMinutes(5).toMillis();
+        for (File tmp : tempFiles()) {
+            try {
+                if (Files.getLastModifiedTime(tmp.toPath()).toMillis() < cutoff) Files.deleteIfExists(tmp.toPath());
+            } catch (IOException | SecurityException ignored) {}
         }
     }
 
     /**
      * Robust load:
-     * - Load main file; if invalid, try restore from backups; if still invalid, quarantine corrupt file and start fresh.
+     * - Salvage the main file, then compare temporary snapshots with rolling backups.
      * - Normalize/repair intervals and persist if changes are needed.
      */
     private void loadConfigRobust() {
@@ -205,20 +166,26 @@ public class UptimeTracker {
             Files.createDirectories(plugin.getDataFolder().toPath());
         } catch (Exception ignored) {}
 
-        if (!dataFile.exists()) {
-            cfg = new YamlConfiguration();
-            cfg.set(KEY_INTERVALS, new ArrayList<Map<String, Object>>());
-            cfg.set(KEY_ALLTIME_SINCE, System.currentTimeMillis());
-            saveConfigAtomicSync();
-            return;
-        }
-
-        YamlConfiguration loaded = tryLoadYaml(dataFile);
-        if (!isConfigSane(loaded)) {
-            plugin.getLogger().warning("[Uptime] uptime.yml is missing/invalid. Attempting restore from backups...");
-            if (restoreFromBackups()) {
-                loaded = tryLoadYaml(dataFile);
+        YamlConfiguration loaded = dataFile.exists() ? tryLoadYaml(dataFile) : null;
+        boolean restored = false;
+        if (isConfigSane(loaded)) {
+            mainHistoryValid = true;
+            // Only discard old snapshots once a valid main file has been read.
+            cleanupLeftoverTempFiles();
+        } else {
+            if (salvageIntervals(loaded)) {
+                quarantineCorruptMain();
+                cfg = loaded;
+                repairNormalizeInMemory();
+                saveConfigAtomicSync(false);
+                plugin.getLogger().warning("[Uptime] Recovered valid intervals from the invalid uptime history.");
+                return;
             }
+            if (dataFile.exists()) {
+                plugin.getLogger().warning("[Uptime] uptime.yml is invalid. Attempting recovery...");
+            }
+            loaded = recoverHistory();
+            restored = loaded != null;
         }
 
         if (!isConfigSane(loaded)) {
@@ -233,11 +200,7 @@ public class UptimeTracker {
 
         cfg = loaded;
 
-        // Repair/normalize (merge, trim, fix bad entries)
-        boolean changed = repairNormalizeInMemory();
-        if (changed) {
-            saveConfigAtomicSync();
-        }
+        if (repairNormalizeInMemory()) saveConfigAtomicSync(!restored);
     }
 
     private YamlConfiguration tryLoadYaml(File file) {
@@ -255,21 +218,59 @@ public class UptimeTracker {
     }
 
     private boolean isConfigSane(YamlConfiguration yc) {
-        if (yc == null) return false;
+        if (yc == null || !(yc.get(KEY_INTERVALS) instanceof List<?> intervals)) return false;
+        if (!intervals.stream().allMatch(UptimeTracker::isValidInterval)) return false;
+        // Legacy histories can omit trackedSince, but a malformed value is not a valid backup.
+        return !yc.contains(KEY_ALLTIME_SINCE) || hasValidTrackingStart(yc);
+    }
 
-        Object raw = yc.get(KEY_INTERVALS);
-        if (raw != null && !(raw instanceof List<?>)) return false;
+    private static boolean isValidInterval(Object item) {
+        if (!(item instanceof Map<?, ?> interval)) return false;
+        long start = toLong(interval.get("start"));
+        return start >= 0 && toLong(interval.get("end")) >= start;
+    }
 
-        List<?> list = yc.getList(KEY_INTERVALS);
-        if (list != null) {
-            for (Object el : list) {
-                if (!(el instanceof Map<?, ?>)) return false;
+    private static boolean hasValidTrackingStart(YamlConfiguration yc) {
+        return (yc.isLong(KEY_ALLTIME_SINCE) || yc.isInt(KEY_ALLTIME_SINCE))
+                && yc.getLong(KEY_ALLTIME_SINCE) >= 0;
+    }
+
+    private boolean salvageIntervals(YamlConfiguration main) {
+        if (main == null || !(main.get(KEY_INTERVALS) instanceof List<?> intervals)) return false;
+        var valid = new ArrayList<>(main.getMapList(KEY_INTERVALS));
+        valid.removeIf(item -> !isValidInterval(item));
+        if (valid.isEmpty()) return false;
+        if (valid.size() != intervals.size()) {
+            // A discarded session's heartbeat must not extend a different run.
+            main.set(KEY_RUNNING_SINCE, null);
+            recoverMissingIntervals(main, valid);
+        }
+        main.set(KEY_INTERVALS, valid);
+        if (!hasValidTrackingStart(main)) main.set(KEY_ALLTIME_SINCE, null);
+        return true;
+    }
+
+    private void recoverMissingIntervals(YamlConfiguration main, List<Map<?, ?>> valid) {
+        long since = hasValidTrackingStart(main) ? main.getLong(KEY_ALLTIME_SINCE) : -1;
+        Set<Long> starts = new HashSet<>();
+        for (var interval : main.getMapList(KEY_INTERVALS)) {
+            starts.add(toLong(interval.get("start")));
+        }
+        for (File file : recoveryCandidates()) {
+            if (!file.isFile() || file.length() == 0) continue;
+            var history = tryLoadYaml(file);
+            if (!isConfigSane(history)) continue;
+            var saved = history.getMapList(KEY_INTERVALS);
+            // Ignore snapshots from an unrelated history. A damaged end may still have a valid start.
+            if ((since < 0 || history.getLong(KEY_ALLTIME_SINCE, -1) != since)
+                    && saved.stream().noneMatch(item -> starts.contains(toLong(item.get("start"))))) continue;
+            // Normalization merges overlapping sessions and enforces the current retention policy.
+            for (var interval : saved) {
+                long start = Math.max(since, toLong(interval.get("start")));
+                long end = toLong(interval.get("end"));
+                if (end > start) valid.add(Map.of("start", start, "end", end));
             }
         }
-
-        // trackedSince should exist and be a plausible epoch ms (allow 0 if older files)
-        long since = yc.getLong(KEY_ALLTIME_SINCE, 0L);
-        return since >= 0;
     }
 
     private void quarantineCorruptMain() {
@@ -285,112 +286,62 @@ public class UptimeTracker {
         }
     }
 
-    private boolean restoreFromBackups() {
-        List<Path> backups = Arrays.asList(bak1, bak2, bak3);
-        for (Path b : backups) {
-            try {
-                if (!Files.exists(b) || Files.size(b) == 0) continue;
-                YamlConfiguration test = tryLoadYaml(b.toFile());
-                if (isConfigSane(test)) {
-                    // Copy backup into main using temp+move (atomic-ish)
-                    String content = Files.readString(b, StandardCharsets.UTF_8);
-                    writeAtomicYamlSnapshot(content);
-                    plugin.getLogger().warning("[Uptime] Restored uptime.yml from backup: " + b.getFileName());
-                    return true;
-                }
-            } catch (Exception ignored) {
-            }
-        }
-        return false;
-    }
-
     // ------------------------- Saving (atomic only) -------------------------
 
     private synchronized void saveConfigAtomicSync() {
+        saveConfigAtomicSync(true);
+    }
+
+    private synchronized void saveConfigAtomicSync(boolean rotateBackups) {
         try {
             String yaml = cfg.saveToString();
-            writeAtomicYamlSnapshot(yaml);
+            writeAtomicYamlSnapshot(yaml, rotateBackups);
         } catch (Exception e) {
             plugin.getLogger().log(Level.WARNING, "[Uptime] Failed to create/save YAML snapshot synchronously", e);
         }
     }
 
-    /**
-     * Coalesced async save:
-     * - snapshot cfg under lock
-     * - if closing/disabled -> sync atomic write
-     * - else schedule one writer that always writes the latest snapshot
-     */
-    private void saveConfigAsync() {
-        final String yamlDump;
-        synchronized (this) {
-            try {
-                yamlDump = cfg.saveToString();
-            } catch (Exception e) {
-                plugin.getLogger().log(Level.WARNING, "[Uptime] Failed to create YAML snapshot for async save", e);
-                return;
-            }
-        }
-
+    private synchronized void saveConfigAsync() {
         if (closing.get() || !plugin.isEnabled()) {
-            try {
-                writeAtomicYamlSnapshot(yamlDump);
-            } catch (IOException io) {
-                plugin.getLogger().log(Level.WARNING, "[Uptime] Failed to write uptime.yml synchronously (closing/disabled)", io);
-            }
+            saveConfigAtomicSync();
             return;
         }
+        // History entries are immutable after publication; the next heartbeat replaces the last map.
+        var snapshot = new YamlConfiguration();
+        snapshot.set(KEY_INTERVALS, cfg.getList(KEY_INTERVALS));
+        snapshot.set(KEY_ALLTIME_SINCE, cfg.get(KEY_ALLTIME_SINCE));
+        snapshot.set(KEY_RUNNING_SINCE, cfg.get(KEY_RUNNING_SINCE));
+        pendingSave.set(snapshot);
+        scheduleWriter();
+    }
 
-        latestYaml.set(yamlDump);
-        saveSeq.incrementAndGet();
-
-        if (!saveScheduled.compareAndSet(false, true)) {
-            return; // a writer is already scheduled/running; it will pick up the latestYaml
-        }
-
+    private void scheduleWriter() {
+        if (!saveScheduled.compareAndSet(false, true)) return;
         try {
             saveExecutor.submit(this::runCoalescedWriter);
         } catch (RejectedExecutionException ex) {
             saveScheduled.set(false);
-            plugin.getLogger().log(Level.FINER, "[Uptime] Save executor rejected async save; falling back to sync write.", ex);
-            try {
-                writeAtomicYamlSnapshot(yamlDump);
-            } catch (IOException io) {
-                plugin.getLogger().log(Level.WARNING, "[Uptime] Failed to write uptime.yml synchronously after rejection", io);
-            }
+            if (!closing.get()) plugin.getLogger().log(Level.WARNING, "[Uptime] Save rejected", ex);
         }
     }
 
     private void runCoalescedWriter() {
         try {
-            while (true) {
-                long target = saveSeq.get();
-                String yaml = latestYaml.get();
-
+            YamlConfiguration snapshot;
+            while (!closing.get() && (snapshot = pendingSave.getAndSet(null)) != null) {
                 try {
-                    writeAtomicYamlSnapshot(yaml);
-                } catch (IOException io) {
-                    plugin.getLogger().log(Level.WARNING, "[Uptime] Failed to write uptime.yml asynchronously", io);
+                    String yaml = snapshot.saveToString();
+                    synchronized (writeLock) {
+                        if (closing.get()) break;
+                        writeAtomicYamlSnapshot(yaml);
+                    }
+                } catch (Exception ex) {
+                    plugin.getLogger().log(Level.WARNING, "[Uptime] Failed to save uptime.yml asynchronously", ex);
                 }
-
-                saveWrittenSeq.set(target);
-
-                // If no newer snapshot requested during our write, we're done.
-                if (saveSeq.get() == target) break;
             }
         } finally {
             saveScheduled.set(false);
-
-            // Handle race: a new save could have been requested after we set saveScheduled=false.
-            if (!closing.get() && plugin.isEnabled() && saveWrittenSeq.get() != saveSeq.get()) {
-                if (saveScheduled.compareAndSet(false, true)) {
-                    try {
-                        saveExecutor.submit(this::runCoalescedWriter);
-                    } catch (RejectedExecutionException ignored) {
-                        saveScheduled.set(false);
-                    }
-                }
-            }
+            if (!closing.get() && pendingSave.get() != null) scheduleWriter();
         }
     }
 
@@ -399,47 +350,59 @@ public class UptimeTracker {
      * Also rotates backups (best-effort) before replacing the main file.
      */
     private void writeAtomicYamlSnapshot(String yamlDump) throws IOException {
-        Path parent = dataFile.toPath().getParent();
-        if (parent == null) parent = plugin.getDataFolder().toPath();
-        Files.createDirectories(parent);
+        writeAtomicYamlSnapshot(yamlDump, true);
+    }
 
-        // Create a unique temp file in same directory.
-        Path tmp = Files.createTempFile(parent, dataFile.getName() + ".", ".tmp");
+    private void writeAtomicYamlSnapshot(String yamlDump, boolean rotateBackups) throws IOException {
+        synchronized (writeLock) {
+            Path parent = dataFile.toPath().getParent();
+            if (parent == null) parent = plugin.getDataFolder().toPath();
+            Files.createDirectories(parent);
 
-        // Write tmp (UTF-8) + force to disk.
-        try (BufferedWriter out = new BufferedWriter(
-                new OutputStreamWriter(
-                        Files.newOutputStream(tmp, StandardOpenOption.CREATE, StandardOpenOption.TRUNCATE_EXISTING),
-                        StandardCharsets.UTF_8))) {
-            out.write(yamlDump);
-            out.flush();
-        } catch (IOException writeEx) {
-            try { Files.deleteIfExists(tmp); } catch (Exception ignored) {}
-            throw writeEx;
+            // Create a unique temp file in same directory.
+            Path tmp = Files.createTempFile(parent, dataFile.getName() + ".", ".tmp");
+
+            // Write tmp (UTF-8) + force to disk.
+            try (BufferedWriter out = new BufferedWriter(
+                    new OutputStreamWriter(
+                            Files.newOutputStream(tmp, StandardOpenOption.CREATE, StandardOpenOption.TRUNCATE_EXISTING),
+                            StandardCharsets.UTF_8))) {
+                out.write(yamlDump);
+                out.flush();
+            } catch (IOException writeEx) {
+                try { Files.deleteIfExists(tmp); } catch (Exception ignored) {}
+                throw writeEx;
+            }
+
+            // fsync temp file
+            try (FileChannel ch = FileChannel.open(tmp, StandardOpenOption.WRITE)) {
+                ch.force(true);
+            } catch (Exception ignored) {
+            }
+
+            if (!Files.exists(tmp) || Files.size(tmp) == 0) {
+                throw new IOException("Temporary file missing/empty after write: " + tmp);
+            }
+
+            // Rotate backups best-effort (do not fail the save if backups fail)
+            if (rotateBackups && mainHistoryValid) rotateBackupsBestEffort();
+
+            try {
+                replaceMain(tmp);
+            } catch (Exception ex) {
+                try { Files.deleteIfExists(tmp); } catch (Exception ignored) {}
+                throw ex;
+            }
         }
+    }
 
-        // fsync temp file
-        try (FileChannel ch = FileChannel.open(tmp, StandardOpenOption.WRITE)) {
-            ch.force(true);
-        } catch (Exception ignored) {
-        }
-
-        if (!Files.exists(tmp) || Files.size(tmp) == 0) {
-            throw new IOException("Temporary file missing/empty after write: " + tmp);
-        }
-
-        // Rotate backups best-effort (do not fail the save if backups fail)
-        rotateBackupsBestEffort();
-
-        // Move into place
+    private void replaceMain(Path tmp) throws IOException {
         try {
             Files.move(tmp, dataFile.toPath(), StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING);
-        } catch (java.nio.file.AtomicMoveNotSupportedException amnse) {
+        } catch (java.nio.file.AtomicMoveNotSupportedException unsupported) {
             Files.move(tmp, dataFile.toPath(), StandardCopyOption.REPLACE_EXISTING);
-        } catch (Exception ex) {
-            try { Files.deleteIfExists(tmp); } catch (Exception ignored) {}
-            throw ex;
         }
+        mainHistoryValid = true;
     }
 
     private void rotateBackupsBestEffort() {
@@ -495,7 +458,12 @@ public class UptimeTracker {
             if (m == null) { changed = true; continue; }
             long s = toLong(m.get("start"));
             long e = toLong(m.get("end"));
-            if (s < 0) { changed = true; continue; }
+            if (s < 0 || s > now) {
+                cfg.set(KEY_RUNNING_SINCE, null);
+                changed = true;
+                continue;
+            }
+            if (e > now) { e = now; changed = true; }
             if (e < s) { e = s; changed = true; }
             parsed.add(new Interval(s, e));
         }
@@ -513,22 +481,19 @@ public class UptimeTracker {
         }
 
         // Merge + trim
-        int retentionDays = getRetentionDays();
-        final long minKeepEnd;
-        if (retentionDays < 0) {
-            minKeepEnd = Long.MIN_VALUE;
-        } else {
-            long retentionMs = Duration.ofDays(Math.max(1, retentionDays)).toMillis();
-            minKeepEnd = now - retentionMs;
-        }
+        long minKeepEnd = retentionCutoff(now);
         long mergeGapMs = getMergeGapMs();
 
         parsed.sort(Comparator.comparingLong(i -> i.start));
         List<Interval> out = new ArrayList<>();
         for (Interval iv : parsed) {
-            if (minKeepEnd != Long.MIN_VALUE && iv.end < minKeepEnd) {
+            if (iv.end < minKeepEnd) {
                 changed = true;
                 continue;
+            }
+            if (iv.start < minKeepEnd) {
+                iv.start = minKeepEnd;
+                changed = true;
             }
             if (out.isEmpty()) {
                 out.add(iv);
@@ -544,19 +509,12 @@ public class UptimeTracker {
             }
         }
 
-        // Ensure trackedSince exists
-        if (!cfg.contains(KEY_ALLTIME_SINCE)) {
-            // Prefer the earliest interval start if available
-            long since = out.isEmpty() ? now : out.getFirst().start;
-            cfg.set(KEY_ALLTIME_SINCE, since);
+        // Persist the coverage boundary so increasing retention cannot restore discarded history.
+        long since = cfg.getLong(KEY_ALLTIME_SINCE, -1L);
+        if (since < 0 || since > now || since < minKeepEnd) {
+            long start = since < 0 || since > now ? (out.isEmpty() ? now : out.getFirst().start) : since;
+            cfg.set(KEY_ALLTIME_SINCE, Math.max(start, minKeepEnd));
             changed = true;
-        } else {
-            long since = cfg.getLong(KEY_ALLTIME_SINCE, now);
-            if (since < 0 || since > now) {
-                long fixed = out.isEmpty() ? now : out.getFirst().start;
-                cfg.set(KEY_ALLTIME_SINCE, fixed);
-                changed = true;
-            }
         }
 
         // Write back normalized list
@@ -568,8 +526,8 @@ public class UptimeTracker {
             saveList.add(m);
         }
 
-        // Only set if different sizes or if we changed anything (simple + safe)
-        if (changed || saveList.size() != raw.size()) {
+        // Sorting alone can change which interval receives the next heartbeat.
+        if (changed || !saveList.equals(raw)) {
             cfg.set(KEY_INTERVALS, saveList);
             changed = true;
         }
@@ -588,10 +546,8 @@ public class UptimeTracker {
 
         cfg.set(KEY_INTERVALS, intervals);
 
-        // Normalize/merge/trim after append (may or may not change anything beyond the append)
+        // Save the new interval even if normalization makes no further changes.
         repairNormalizeInMemory();
-
-        // Always save because the append itself changed the data
         saveConfigAsync();
     }
 
@@ -609,17 +565,9 @@ public class UptimeTracker {
             return;
         }
 
-        Map<String, Object> last = intervals.getLast();
-        if (last == null) {
-            Map<String, Object> entry = new HashMap<>();
-            entry.put("start", endMs);
-            entry.put("end", endMs);
-            intervals.add(entry);
-            cfg.set(KEY_INTERVALS, intervals);
-            return;
-        }
-
+        var last = new HashMap<>(intervals.getLast());
         last.put("end", endMs);
+        intervals.set(intervals.size() - 1, last);
         cfg.set(KEY_INTERVALS, intervals);
     }
 
@@ -678,7 +626,7 @@ public class UptimeTracker {
         // Final synchronous atomic save (no non-atomic saves)
         saveConfigAtomicSync();
 
-        // Stop executor and prevent old snapshots from overwriting final state
+        // Pending writers skip on closing; the write lock serialized the final save with any active write.
         saveExecutor.shutdown();
         try {
             if (!saveExecutor.awaitTermination(5, TimeUnit.SECONDS)) {
@@ -694,13 +642,21 @@ public class UptimeTracker {
         if (lastSeenMs <= 0) return;
 
         long now = System.currentTimeMillis();
-        if (now <= lastSeenMs) return;
+        if (now < lastSeenMs) {
+            repairNormalizeInMemory();
+            appendInterval(now, now);
+        }
 
         // Update interval end + heartbeat and save together.
         updateLastIntervalEndInMemory(now);
         lastSeenMs = now;
         cfg.set(KEY_RUNNING_SINCE, lastSeenMs);
 
+        // Bound retained history during long runs without sorting intervals every heartbeat.
+        long cutoff = retentionCutoff(now);
+        if (cutoff > 0 && cfg.getLong(KEY_ALLTIME_SINCE) <= cutoff - Duration.ofHours(1).toMillis()) {
+            repairNormalizeInMemory();
+        }
         saveConfigAsync();
     }
 
@@ -726,86 +682,64 @@ public class UptimeTracker {
         ZoneId zone = ZoneId.systemDefault();
         ZonedDateTime nowZ = Instant.ofEpochMilli(now).atZone(zone);
 
-        long uptimeSeconds;
-        long periodPossibleSeconds;
+        long trackedSince = Math.max(cfg.getLong(KEY_ALLTIME_SINCE, now), retentionCutoff(now));
+        long windowStart;
         String label;
 
         switch (period.toLowerCase(Locale.ROOT)) {
             case "day": {
-                long bucketStart = nowZ.toLocalDate().atStartOfDay(zone).toInstant().toEpochMilli();
-                uptimeSeconds = computeOverlap(bucketStart, now);
-                periodPossibleSeconds = Math.max(0L, (now - bucketStart) / 1000L);
+                windowStart = nowZ.toLocalDate().atStartOfDay(zone).toInstant().toEpochMilli();
                 label = "Today";
                 break;
             }
             case "week": {
                 WeekFields wf = WeekFields.ISO;
                 LocalDate startOfWeek = nowZ.toLocalDate().with(wf.dayOfWeek(), 1);
-                long bucketStart = startOfWeek.atStartOfDay(zone).toInstant().toEpochMilli();
-                uptimeSeconds = computeOverlap(bucketStart, now);
-                periodPossibleSeconds = Math.max(0L, (now - bucketStart) / 1000L);
+                windowStart = startOfWeek.atStartOfDay(zone).toInstant().toEpochMilli();
                 label = "This week";
                 break;
             }
             case "month": {
                 LocalDate startOfMonth = nowZ.toLocalDate().withDayOfMonth(1);
-                long bucketStart = startOfMonth.atStartOfDay(zone).toInstant().toEpochMilli();
-                uptimeSeconds = computeOverlap(bucketStart, now);
-                periodPossibleSeconds = Math.max(0L, (now - bucketStart) / 1000L);
+                windowStart = startOfMonth.atStartOfDay(zone).toInstant().toEpochMilli();
                 label = "This month";
                 break;
             }
             case "year": {
                 LocalDate startOfYear = nowZ.toLocalDate().withDayOfYear(1);
-                long bucketStart = startOfYear.atStartOfDay(zone).toInstant().toEpochMilli();
-                uptimeSeconds = computeOverlap(bucketStart, now);
-                periodPossibleSeconds = Math.max(0L, (now - bucketStart) / 1000L);
+                windowStart = startOfYear.atStartOfDay(zone).toInstant().toEpochMilli();
                 label = "This year";
                 break;
             }
             case "alltime": {
-                long trackedSince = cfg.getLong(KEY_ALLTIME_SINCE, now);
-                uptimeSeconds = computeOverlap(trackedSince, now);
-                periodPossibleSeconds = Math.max(0L, (now - trackedSince) / 1000L);
+                windowStart = trackedSince;
                 label = "All time";
                 break;
             }
 
             case "24h": {
-                long cutoff = now - Duration.ofHours(24).toMillis();
-                uptimeSeconds = computeOverlap(cutoff, now);
-                long trackedSince = cfg.getLong(KEY_ALLTIME_SINCE, now);
-                periodPossibleSeconds = Math.max(0L, (now - Math.max(cutoff, trackedSince)) / 1000L);
+                windowStart = now - Duration.ofHours(24).toMillis();
                 label = "Past 24 hours";
                 break;
             }
             case "7d":
             case "7days":
             case "1week": {
-                long cutoff = now - Duration.ofDays(7).toMillis();
-                uptimeSeconds = computeOverlap(cutoff, now);
-                long trackedSince = cfg.getLong(KEY_ALLTIME_SINCE, now);
-                periodPossibleSeconds = Math.max(0L, (now - Math.max(cutoff, trackedSince)) / 1000L);
+                windowStart = now - Duration.ofDays(7).toMillis();
                 label = "Past 7 days";
                 break;
             }
             case "30d":
             case "30days":
             case "1month": {
-                long cutoff = now - Duration.ofDays(30).toMillis();
-                uptimeSeconds = computeOverlap(cutoff, now);
-                long trackedSince = cfg.getLong(KEY_ALLTIME_SINCE, now);
-                periodPossibleSeconds = Math.max(0L, (now - Math.max(cutoff, trackedSince)) / 1000L);
+                windowStart = now - Duration.ofDays(30).toMillis();
                 label = "Past 30 days";
                 break;
             }
             case "365d":
             case "365days":
             case "1year": {
-                long cutoff = now - Duration.ofDays(365).toMillis();
-                uptimeSeconds = computeOverlap(cutoff, now);
-                long trackedSince = cfg.getLong(KEY_ALLTIME_SINCE, now);
-                periodPossibleSeconds = Math.max(0L, (now - Math.max(cutoff, trackedSince)) / 1000L);
+                windowStart = now - Duration.ofDays(365).toMillis();
                 label = "Past 365 days";
                 break;
             }
@@ -814,16 +748,23 @@ public class UptimeTracker {
                 return null;
         }
 
-        double percent = (periodPossibleSeconds > 0) ? (100.0 * uptimeSeconds / periodPossibleSeconds) : 0.0;
-        return new UptimeSummary(label, uptimeSeconds, periodPossibleSeconds, percent,
-                Instant.ofEpochMilli(cfg.getLong(KEY_ALLTIME_SINCE, System.currentTimeMillis())));
+        long start = Math.max(windowStart, trackedSince);
+        long possibleMillis = Math.max(0L, now - start);
+        long uptimeMillis = computeOverlapMillis(start, now);
+        double percent = possibleMillis > 0 ? 100.0 * uptimeMillis / possibleMillis : 0.0;
+        if (windowStart < trackedSince || period.equalsIgnoreCase("alltime")) {
+            label += " (since " + Instant.ofEpochMilli(trackedSince).atZone(zone).toLocalDate() + ")";
+        }
+        return new UptimeSummary(label, uptimeMillis / 1000L, possibleMillis / 1000L, percent,
+                Instant.ofEpochMilli(trackedSince));
     }
 
     /**
-     * Compute overlap seconds between [windowStartMs, nowMs) and stored intervals + live time since last flush.
+     * Sum stored intervals and live time before rounding to whole seconds.
      */
-    private long computeOverlap(long windowStartMs, long nowMs) {
+    private long computeOverlapMillis(long windowStartMs, long nowMs) {
         long total = 0L;
+        long historyEnd = lastSeenMs > 0 ? Math.min(lastSeenMs, nowMs) : nowMs;
 
         List<Map<String, Object>> intervals = getIntervalsMutable();
         for (Map<String, Object> m : intervals) {
@@ -834,9 +775,9 @@ public class UptimeTracker {
             if (e < s) e = s;
 
             long overlapStart = Math.max(s, windowStartMs);
-            long overlapEnd = Math.min(e, nowMs);
+            long overlapEnd = Math.min(e, historyEnd);
             if (overlapStart < overlapEnd) {
-                total += (overlapEnd - overlapStart) / 1000L;
+                total += overlapEnd - overlapStart;
             }
         }
 
@@ -845,7 +786,7 @@ public class UptimeTracker {
         if (ls > 0 && ls < nowMs) {
             long overlapStart = Math.max(ls, windowStartMs);
             if (overlapStart < nowMs) {
-                total += (nowMs - overlapStart) / 1000L;
+                total += nowMs - overlapStart;
             }
         }
 
@@ -856,7 +797,7 @@ public class UptimeTracker {
 
     private static long toLong(Object o) {
         if (o == null) return -1L;
-        if (o instanceof Number) return ((Number) o).longValue();
+        if (o instanceof Long || o instanceof Integer) return ((Number) o).longValue();
         try {
             return Long.parseLong(String.valueOf(o));
         } catch (Exception ignored) {
@@ -874,6 +815,12 @@ public class UptimeTracker {
 
     private int getFlushIntervalSeconds() {
         return getConfigInt("uptime.flush-interval-seconds", DEFAULT_FLUSH_SECONDS);
+    }
+
+    private long retentionCutoff(long now) {
+        int days = getRetentionDays();
+        if (days < 0 || days > now / Duration.ofDays(1).toMillis()) return 0L;
+        return now - Duration.ofDays(Math.max(1, days)).toMillis();
     }
 
     private int getRetentionDays() {
@@ -919,7 +866,8 @@ public class UptimeTracker {
         }
 
         @Override
-        public boolean onCommand(@NotNull CommandSender sender, @NotNull Command command, @NotNull String label, @NotNull String [] args) {
+        public boolean onCommand(@NotNull CommandSender sender, @NotNull Command command, @NotNull String label,
+                                 @NotNull String @NotNull [] args) {
             return handleCommand(sender, args);
         }
 
@@ -961,7 +909,7 @@ public class UptimeTracker {
         public List<String> onTabComplete(@NotNull CommandSender sender,
                                           @NotNull Command command,
                                           @NotNull String alias,
-                                          @NotNull String[] args) {
+                                          @NotNull String @NotNull [] args) {
             if (args.length != 1) {
                 return Collections.emptyList();
             }
